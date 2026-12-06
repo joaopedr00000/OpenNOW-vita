@@ -29,7 +29,10 @@ jobs:
           unzip -t OpenNOW-OPT01-LOGFIX-0036.vpk
           unzip -p OpenNOW-OPT01-LOGFIX-0036.vpk sce_sys/param.sfo | grep -aF '00.36' >/dev/null
           unzip -p OpenNOW-OPT01-LOGFIX-0036.vpk opt01-logfix.txt | grep -F 'OPT01-LOGFIX-0036' >/dev/null
-          grep -aF 'OPT01-LOGFIX-0036' target/armv7-sony-vita-newlibeabihf/release/opennow-vita >/dev/null
+          grep -aF 'OPT01-LOGFIX-0036' target/armv7-sony-vita-newlibeabihf/release/opennow-vita.elf >/dev/null
+          unzip -p OpenNOW-OPT01-LOGFIX-0036.vpk eboot.bin > /tmp/opt01-packaged-eboot.bin
+          cmp /tmp/opt01-packaged-eboot.bin target/armv7-sony-vita-newlibeabihf/release/opennow-vita.self
+          echo "VPK identity and executable verified"
           sha256sum OpenNOW-OPT01-LOGFIX-0036.vpk
       - uses: actions/upload-artifact@v4
         with:
