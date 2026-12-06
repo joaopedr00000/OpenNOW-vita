@@ -253,6 +253,15 @@ mod vita {
 
         fn initialize(width: u32, height: u32) -> Result<Self> {
             let module_loaded = Self::load_module()?;
+            if std::path::Path::new("ux0:/data/opennow/public-decoder").exists() {
+                match unsafe { Self::initialize_public(width, height) } {
+                    Ok(()) => return Ok(Self { module_loaded, backend: LibraryBackend::Public }),
+                    Err(error) => {
+                        if module_loaded { unsafe { sceSysmoduleUnloadModule(SCE_SYSMODULE_AVCDEC); } }
+                        return Err(error).context("experimental public decoder initialization failed; remove public-decoder marker");
+                    }
+                }
+            }
 
             match unsafe { Self::try_initialize_internal(width, height) } {
                 Ok(codec_memory) => {
@@ -645,7 +654,7 @@ mod vita {
 
                 let actual = ((picture.info.pts.upper as u64) << 32) | picture.info.pts.lower as u64;
                 if actual != 0 && actual <= input_pts && actual % AU_PTS_STEP == 0 { self.lab_returned_pts = Some(actual); }
-                Ok(Some(input_pts))
+                Ok(Some(self.lab_returned_pts.unwrap_or(input_pts)))
             }
         }
     }

@@ -42,6 +42,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 use crate::log_stream;
+mod native_pad;
 
 const NATIVE_OUTPUT_WIDTH: u32 = 960;
 const NATIVE_OUTPUT_HEIGHT: u32 = 544;
@@ -99,6 +100,7 @@ enum PeerCommand {
 
 pub struct PeerEngine {
     command_tx: mpsc::UnboundedSender<PeerCommand>,
+    native_pad: native_pad::Sampler,
     event_rx: mpsc::UnboundedReceiver<PeerEvent>,
     is_connected: Arc<AtomicBool>,
     video_output: Arc<DirectVideoOutput>,
@@ -185,8 +187,10 @@ impl PeerEngine {
             })
             .context("failed to spawn peer thread")?;
 
+        let native_pad = native_pad::Sampler::new(command_tx.clone());
         Ok(Self {
             command_tx,
+            native_pad,
             event_rx,
             is_connected,
             video_output,
@@ -211,7 +215,7 @@ impl PeerEngine {
     /// Ships one controller snapshot to the game (timestamped inside the peer thread on the
     /// session clock).
     pub fn send_gamepad(&self, input: GamepadInput) {
-        let _ = self.command_tx.send(PeerCommand::Gamepad(input, Instant::now()));
+        self.native_pad.submit(input, &self.command_tx);
     }
 
     /// Ships one pointer event to the host desktop. Unlike gamepad snapshots these are discrete
@@ -259,6 +263,7 @@ impl PeerEngine {
 
 impl Drop for PeerEngine {
     fn drop(&mut self) {
+        self.native_pad.stop();
         let _ = self.command_tx.send(PeerCommand::Close);
         self.video_output.clear_targets();
     }
@@ -1022,6 +1027,8 @@ async fn run_peer(
                     log_stream!("OPT01 window_ms={window_ms} rtt_ms={rtt_label} fps={fps:.0} kbps={kbps:.0} jitter_ms={jitter_ms:.1} pli_total={pli_sent_count} dropped_total={dropped_frames_total} decoder_errors_total={} queue_full_total={} retry_polls={} retry_hits={} pts_distance_milli_au={}",
                         m.decode_errors.load(Ordering::Relaxed), m.queue_full.load(Ordering::Relaxed),
                         m.retry_polls.swap(0, Ordering::Relaxed), m.retry_hits.swap(0, Ordering::Relaxed), m.lab_pts_distance.take());
+                    log_stream!("GV02 au_normalized={} au_bypassed={} au_disabled={} log_dropped={} {}", m.au_normalized.load(Ordering::Relaxed), m.au_bypassed.load(Ordering::Relaxed), m.au_normalization_disabled.load(Ordering::Relaxed), crate::logger::dropped(), native_pad::stats());
+                    log_stream!("GV02 {}", crate::streaming::audio::stats_line());
                     log_stream!("LAB01 window_ms={window_ms} au_queue={} submit={} get_picture={} picture_ready={} target_acquire={} publish_to_select={} input_enqueue_to_channel={} input_coalesced={} input_send_errors={}",
                         m.lab_queue.take(), m.lab_submit.take(), m.lab_picture.take(),
                         m.lab_picture_ready.take(), m.lab_target.take(), video_output.lab_select.take(),

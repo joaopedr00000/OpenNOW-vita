@@ -38,7 +38,7 @@ const AUDIO_START_BUFFER_BYTES: u32 = AUDIO_BYTES_PER_SECOND * 40 / 1_000;
 
 /// How long the queue must stay empty before playback is treated as genuinely over rather than
 /// momentarily starved.
-const STREAM_IDLE_PAUSE: Duration = Duration::from_millis(250);
+const STREAM_IDLE_PAUSE: Duration = Duration::from_millis(40);
 /// Hard reset, kept well above the ceiling so it only fires when something is genuinely wrong -
 /// ordinary drift is handled by dropping single frames at `MAX_QUEUED_AUDIO_BYTES`.
 const AUDIO_RESYNC_BYTES: u32 = AUDIO_BYTES_PER_SECOND * 150 / 1_000;
@@ -47,7 +47,7 @@ const MAX_OPUS_FRAME_SAMPLES_PER_CHANNEL: usize = 5_760;
 ///
 /// The worker drains this to empty on every pass, so packets do not accumulate here the way they
 /// would in a queue feeding a real-time consumer.
-const MAX_PENDING_OPUS_PACKETS: usize = 6;
+const MAX_PENDING_OPUS_PACKETS: usize = 12;
 
 /// NVIDIA advertises `ptime=10`, so one packet is 10 ms - 480 samples per channel.
 const AUDIO_FRAME_SAMPLES_PER_CHANNEL: i32 = 480;
@@ -487,6 +487,8 @@ struct AudioStats {
     /// Current depth of the SDL queue, in milliseconds of audio.
     queued_ms: AtomicU32,
     applied_gain_x100: AtomicU32,
+    target_ms: AtomicU32,
+    trim_frames: AtomicU64,
 }
 
 static STATS: AudioStats = AudioStats {
@@ -501,6 +503,8 @@ static STATS: AudioStats = AudioStats {
     underruns: AtomicU64::new(0),
     queued_ms: AtomicU32::new(0),
     applied_gain_x100: AtomicU32::new(0),
+    target_ms: AtomicU32::new(60),
+    trim_frames: AtomicU64::new(0),
 };
 
 fn reset_stats() {
@@ -515,12 +519,16 @@ fn reset_stats() {
     STATS.underruns.store(0, Ordering::Relaxed);
     STATS.queued_ms.store(0, Ordering::Relaxed);
     STATS.applied_gain_x100.store(0, Ordering::Relaxed);
+    STATS.target_ms.store(60, Ordering::Relaxed);
+    STATS.trim_frames.store(0, Ordering::Relaxed);
 }
 
 /// One line of audio diagnostics for the streaming overlay.
 pub fn stats_line() -> String {
     format!(
-        "aud q:{}ms und:{} rx:{} dec:{} plc:{} red:{} late:{} drop:{}/{} err:{} gain:{:.2}x",
+        "aud target:{}ms trim:{} q:{}ms und:{} rx:{} dec:{} plc:{} red:{} late:{} drop:{}/{} err:{} gain:{:.2}x",
+        STATS.target_ms.load(Ordering::Relaxed),
+        STATS.trim_frames.load(Ordering::Relaxed),
         STATS.queued_ms.load(Ordering::Relaxed),
         STATS.underruns.load(Ordering::Relaxed),
         STATS.packets_rx.load(Ordering::Relaxed),
@@ -669,16 +677,19 @@ pub struct AudioRenderer {
     /// Kept alive so SDL does not shut the audio subsystem down under the device.
     _audio: sdl2::AudioSubsystem,
     device: AudioDevice,
+    worker: Option<std::thread::JoinHandle<()>>,
 }
 
 impl AudioRenderer {
     pub fn new(audio: &sdl2::AudioSubsystem) -> Result<Self> {
         let device = AudioDevice::open()?;
-        publish_inbox(Some(spawn_decode_worker(device)?));
+        let (sender, worker) = match spawn_decode_worker(device) { Ok(v) => v, Err(e) => { device.close(); return Err(e); } };
+        publish_inbox(Some(sender));
 
         Ok(Self {
             _audio: audio.clone(),
             device,
+            worker: Some(worker),
         })
     }
 }
@@ -686,19 +697,38 @@ impl AudioRenderer {
 impl Drop for AudioRenderer {
     fn drop(&mut self) {
         publish_inbox(None);
+        if let Some(worker) = self.worker.take() { let _ = worker.join(); }
         self.device.set_paused(true);
         self.device.close();
     }
 }
 
-fn spawn_decode_worker(device: AudioDevice) -> Result<SyncSender<AudioPacket>> {
+// Derived from B429 policy::shorten_stereo_pcm; fixed slice avoids allocations.
+fn shorten_stereo(samples: &mut [i16], trim: usize) -> usize {
+    let frames = samples.len()/2;
+    if frames < 2 || trim == 0 || trim > frames/50 { return frames; }
+    let out = frames - trim;
+    let denom = (out-1) as i32;
+    for i in 0..out {
+        let pos = i as i32 * (frames-1) as i32;
+        let j = (pos/denom) as usize;
+        let f = pos%denom;
+        let next = (j+1).min(frames-1);
+        for ch in 0..2 {
+            let aa = i32::from(samples[j*2+ch]); let bb = i32::from(samples[next*2+ch]);
+            samples[i*2+ch] = ((aa*(denom-f)+bb*f)/denom) as i16;
+        }
+    }
+    out
+}
+fn spawn_decode_worker(device: AudioDevice) -> Result<(SyncSender<AudioPacket>, std::thread::JoinHandle<()>)> {
     let (packets_tx, packets_rx) = sync_channel::<AudioPacket>(MAX_PENDING_OPUS_PACKETS);
 
     let mut decoder = NativeOpusDecoder::new().context("failed to create Opus decoder")?;
     let mut gain = GainStage::new(crate::gfn::stream_prefs::audio_boost().percent());
     reset_stats();
 
-    std::thread::Builder::new()
+    let worker = std::thread::Builder::new()
         .name("opennow-vita-audio-decode".to_owned())
         .spawn(move || {
             crate::thread_affinity::pin_current_thread(
@@ -707,15 +737,27 @@ fn spawn_decode_worker(device: AudioDevice) -> Result<SyncSender<AudioPacket>> {
             );
             let mut jitter = JitterBuffer::new(TARGET_BUFFER_MS);
             let mut started = false;
+            let mut target_ms = 60u32;
+            let mut low_water = u32::MAX;
+            let mut last_adjustment = Instant::now();
+            let mut last_packet = Instant::now();
             let mut empty_since: Option<Instant> = None;
             let mut decode_buf = vec![0i16; MAX_OPUS_FRAME_SAMPLES_PER_CHANNEL * AUDIO_CHANNELS];
             // Long enough to notice a stalled stream, short enough that the jitter buffer's hold
             // deadline is honoured with roughly one packet of slack.
-            let poll_interval = Duration::from_millis(12);
+            let poll_interval = Duration::from_millis(5);
 
             loop {
                 match packets_rx.recv_timeout(poll_interval) {
-                    Ok(packet) => jitter.push(packet),
+                    Ok(packet) => {
+                        if last_packet.elapsed() >= EPOCH_RESET_GAP {
+                            device.set_paused(true); device.clear(); started = false;
+                            jitter = JitterBuffer::new(TARGET_BUFFER_MS);
+                            if let Ok(new_decoder) = NativeOpusDecoder::new() { decoder = new_decoder; }
+                            gain.reset(); empty_since = None; low_water = u32::MAX;
+                        }
+                        last_packet = Instant::now(); jitter.push(packet);
+                    },
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 }
@@ -729,6 +771,7 @@ fn spawn_decode_worker(device: AudioDevice) -> Result<SyncSender<AudioPacket>> {
                 STATS
                     .queued_ms
                     .store(queued / (AUDIO_BYTES_PER_SECOND / 1_000), Ordering::Relaxed);
+                if started { low_water = low_water.min(queued / (AUDIO_BYTES_PER_SECOND / 1_000)); }
                 if queued == 0 {
                     if started && empty_since.is_none() {
                         // Counted once per dry spell, so the number reads as "times the audio ran
@@ -739,10 +782,21 @@ fn spawn_decode_worker(device: AudioDevice) -> Result<SyncSender<AudioPacket>> {
                     if started && since.elapsed() >= STREAM_IDLE_PAUSE {
                         device.set_paused(true);
                         started = false;
+                        if last_packet.elapsed() < EPOCH_RESET_GAP {
+                            target_ms = (target_ms + 10).min(110);
+                            last_adjustment = Instant::now();
+                            low_water = u32::MAX;
+                        }
                     }
                 } else {
                     empty_since = None;
                 }
+                if last_adjustment.elapsed() >= Duration::from_secs(30) {
+                    if started && low_water >= 20 { target_ms = target_ms.saturating_sub(5).max(50); }
+                    low_water = u32::MAX;
+                    last_adjustment = Instant::now();
+                }
+                STATS.target_ms.store(target_ms, Ordering::Relaxed);
 
                 while let Some(release) = jitter.next() {
                     let samples_per_channel = match release {
@@ -782,6 +836,14 @@ fn spawn_decode_worker(device: AudioDevice) -> Result<SyncSender<AudioPacket>> {
                     let sample_count = samples_per_channel * AUDIO_CHANNELS;
                     let frame = &mut decode_buf[..sample_count];
                     gain.apply(frame);
+                    // GreenVita B429 stereo-preserving rate correction, at most 2%.
+                    let q_ms = device.queued_bytes() / (AUDIO_BYTES_PER_SECOND / 1_000);
+                    let trim = if started && empty_since.is_none() && samples_per_channel >= 128 && q_ms >= target_ms + 8 {
+                        samples_per_channel * if q_ms >= target_ms + 20 { 2 } else { 1 } / 100
+                    } else { 0 };
+                    let remaining = shorten_stereo(frame, trim);
+                    STATS.trim_frames.fetch_add((samples_per_channel - remaining) as u64, Ordering::Relaxed);
+                    let frame = &frame[..remaining * AUDIO_CHANNELS];
                     STATS.decoded.fetch_add(1, Ordering::Relaxed);
                     STATS
                         .applied_gain_x100
@@ -796,19 +858,19 @@ fn spawn_decode_worker(device: AudioDevice) -> Result<SyncSender<AudioPacket>> {
 
                     let queued = device.queued_bytes();
                     let frame_bytes = std::mem::size_of_val(frame) as u32;
-                    if queued >= AUDIO_RESYNC_BYTES {
+                    if queued >= AUDIO_BYTES_PER_SECOND * (target_ms + 100) / 1000 {
                         // Genuinely drifting: nothing short of a reset brings latency back.
                         device.set_paused(true);
                         device.clear();
                         started = false;
-                    } else if queued.saturating_add(frame_bytes) > MAX_QUEUED_AUDIO_BYTES {
+                    } else if queued.saturating_add(frame_bytes) > AUDIO_BYTES_PER_SECOND * (target_ms + 60) / 1000 {
                         // A burst. Dropping this frame keeps playback continuous, where clearing
                         // would throw away good buffered audio and force a re-buffer.
                         STATS.queue_drops.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
                     device.queue(frame);
-                    if !started && device.queued_bytes() >= AUDIO_START_BUFFER_BYTES {
+                    if !started && device.queued_bytes() >= AUDIO_BYTES_PER_SECOND * target_ms / 1000 {
                         device.set_paused(false);
                         started = true;
                     }
@@ -818,7 +880,7 @@ fn spawn_decode_worker(device: AudioDevice) -> Result<SyncSender<AudioPacket>> {
         })
         .context("failed to spawn audio decode worker")?;
 
-    Ok(packets_tx)
+    Ok((packets_tx, worker))
 }
 
 #[cfg(test)]

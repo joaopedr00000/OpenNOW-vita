@@ -16,11 +16,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const AU_QUEUE_CAP: usize = 6;
+const AU_QUEUE_CAP: usize = 8; // B429 burst headroom; original recovery still applies
 const AU_QUEUE_FLOOR: usize = 1;
 const PICTURE_POLL_INTERVAL: Duration = Duration::from_millis(1);
 // Bounded extra polls only after a fresh AU; do not spin on reorder-held pictures.
-const EMPTY_POLL_RETRIES: u8 = 2;
+const EMPTY_POLL_RETRIES: u8 = 0;
 
 const BLANK_FRAME_FALLBACK_STREAK: u32 = 30;
 const BLANK_FRAME_SAMPLE_BYTES: usize = 512;
@@ -217,6 +217,8 @@ fn run_decode_loop(
     metrics: Arc<VideoMetrics>,
 ) {
     let mut decoder = Some(initial_decoder);
+    metrics.au_normalization_disabled.store(std::path::Path::new("ux0:/data/opennow/original-au").exists(), Ordering::Relaxed);
+    crate::log_stream!("GV02 au_normalization={} ", !metrics.au_normalization_disabled.load(Ordering::Relaxed));
     let mut frame_id: u64 = 0;
     let mut output_state = DecoderOutputState {
         blank_check_active: true,
@@ -277,7 +279,7 @@ fn submit_queued_access_unit(
     generation: &AtomicU64,
     latest_frame: &Mutex<Option<(u64, DecodedFrame)>>,
     frame_id: &mut u64,
-    access_unit: QueuedAccessUnit,
+    mut access_unit: QueuedAccessUnit,
     direct_output: &DirectVideoOutput,
     output_state: &mut DecoderOutputState,
     metrics: &VideoMetrics,
@@ -300,6 +302,12 @@ fn submit_queued_access_unit(
     }
 
     metrics.lab_queue.record(access_unit.enqueued_at.elapsed());
+    if !metrics.au_normalization_disabled.load(Ordering::Relaxed) {
+        match super::au_normalize::normalize(&mut access_unit.data) {
+            super::au_normalize::Normalized::Applied => { metrics.au_normalized.fetch_add(1, Ordering::Relaxed); },
+            super::au_normalize::Normalized::Bypassed => { metrics.au_bypassed.fetch_add(1, Ordering::Relaxed); },
+        }
+    }
     let submit_started = Instant::now();
     let submit_result = catch_unwind(AssertUnwindSafe(|| {
         decoder
@@ -325,6 +333,7 @@ fn submit_queued_access_unit(
         }
         Ok(Err(error)) => {
             eprintln!("H264 AU submit error, recreating decoder: {error:#}");
+            if !metrics.au_normalization_disabled.swap(true, Ordering::Relaxed) { crate::log_stream!("GV02 disabled AU normalization after decoder error"); }
             metrics.decode_errors.fetch_add(1, Ordering::Relaxed);
             *decoder = None;
             output_state.picture_pending = false;
@@ -332,6 +341,7 @@ fn submit_queued_access_unit(
         }
         Err(_) => {
             eprintln!("H264 decoder panicked on submit; recreating on next frame");
+            if !metrics.au_normalization_disabled.swap(true, Ordering::Relaxed) { crate::log_stream!("GV02 disabled AU normalization after decoder error"); }
             metrics.decode_errors.fetch_add(1, Ordering::Relaxed);
             *decoder = None;
             output_state.picture_pending = false;
@@ -472,12 +482,14 @@ fn drain_picture(
         }
         Ok(Err(error)) => {
             eprintln!("H264 get_picture error, recreating decoder: {error:#}");
+            if !metrics.au_normalization_disabled.swap(true, Ordering::Relaxed) { crate::log_stream!("GV02 disabled AU normalization after decoder error"); }
             metrics.decode_errors.fetch_add(1, Ordering::Relaxed);
             *decoder = None;
             output_state.picture_pending = false;
         }
         Err(_) => {
             eprintln!("H264 decoder panicked on get_picture; recreating on next frame");
+            if !metrics.au_normalization_disabled.swap(true, Ordering::Relaxed) { crate::log_stream!("GV02 disabled AU normalization after decoder error"); }
             metrics.decode_errors.fetch_add(1, Ordering::Relaxed);
             *decoder = None;
             output_state.picture_pending = false;

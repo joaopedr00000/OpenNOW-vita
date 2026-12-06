@@ -42,8 +42,10 @@ fn main() -> anyhow::Result<()> {
         .enable_all()
         .build()?;
 
-    runtime.block_on(async {
+    let result = runtime.block_on(async {
         let app = App::new()?;
         shell::run(app).await
-    })
+    });
+    logger::shutdown();
+    result
 }

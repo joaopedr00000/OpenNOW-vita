@@ -4,6 +4,7 @@
 // See THIRD_PARTY_NOTICES.md.
 
 mod decoder;
+mod au_normalize;
 #[cfg(target_os = "vita")]
 mod memory;
 mod worker;
@@ -316,6 +317,9 @@ pub struct VideoMetrics {
     pub lab_unmatched: AtomicU64,
     pub retry_polls: AtomicU64,
     pub retry_hits: AtomicU64,
+    pub au_normalized: AtomicU64,
+    pub au_bypassed: AtomicU64,
+    pub au_normalization_disabled: AtomicBool,
     pub lab_pts_distance: lab::LabTiming,
 }
 

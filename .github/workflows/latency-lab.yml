@@ -1,8 +1,8 @@
-name: OpenNOW OPT01 LOGFIX 0036
+name: OpenNOW GV02 0037
 
 on:
   push:
-    branches: ['test/latency-optimized-logfix']
+    branches: ['test/greenvita-adaptation-02']
 
 permissions:
   contents: read
@@ -18,25 +18,27 @@ jobs:
         run: |
           rustc --edition=2024 --test src/streaming/video/lab.rs -o /tmp/opennow-lab-test
           /tmp/opennow-lab-test
+          rustc --edition=2024 --test src/streaming/video/au_normalize.rs -o /tmp/opennow-au-test
+          /tmp/opennow-au-test
       - name: Build experimental VPK (no release)
         env:
           RUSTFLAGS: "-C target-feature=-neon"
         run: cargo vita build vpk --release
       - name: Prepare test artifact
-        run: cp target/armv7-sony-vita-newlibeabihf/release/opennow-vita.vpk OpenNOW-OPT01-LOGFIX-0036.vpk
+        run: cp target/armv7-sony-vita-newlibeabihf/release/opennow-vita.vpk OpenNOW-GV02-0037.vpk
       - name: Validate VPK identity
         run: |
-          unzip -t OpenNOW-OPT01-LOGFIX-0036.vpk
-          unzip -p OpenNOW-OPT01-LOGFIX-0036.vpk sce_sys/param.sfo | grep -aF '00.36' >/dev/null
-          unzip -p OpenNOW-OPT01-LOGFIX-0036.vpk opt01-logfix.txt | grep -F 'OPT01-LOGFIX-0036' >/dev/null
-          grep -aF 'OPT01-LOGFIX-0036' target/armv7-sony-vita-newlibeabihf/release/opennow-vita.elf >/dev/null
-          unzip -p OpenNOW-OPT01-LOGFIX-0036.vpk eboot.bin > /tmp/opt01-packaged-eboot.bin
+          unzip -t OpenNOW-GV02-0037.vpk
+          unzip -p OpenNOW-GV02-0037.vpk sce_sys/param.sfo | grep -aF '00.37' >/dev/null
+          unzip -p OpenNOW-GV02-0037.vpk gv02.txt | grep -F 'GV02-0037' >/dev/null
+          grep -aF 'GV02-0037' target/armv7-sony-vita-newlibeabihf/release/opennow-vita.elf >/dev/null
+          unzip -p OpenNOW-GV02-0037.vpk eboot.bin > /tmp/opt01-packaged-eboot.bin
           cmp /tmp/opt01-packaged-eboot.bin target/armv7-sony-vita-newlibeabihf/release/opennow-vita.self
           echo "VPK identity and executable verified"
-          sha256sum OpenNOW-OPT01-LOGFIX-0036.vpk
+          sha256sum OpenNOW-GV02-0037.vpk
       - uses: actions/upload-artifact@v4
         with:
-          name: OpenNOW-OPT01-LOGFIX-0036
-          path: OpenNOW-OPT01-LOGFIX-0036.vpk
+          name: OpenNOW-GV02-0037
+          path: OpenNOW-GV02-0037.vpk
           retention-days: 7
           if-no-files-found: error

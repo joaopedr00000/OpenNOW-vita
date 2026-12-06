@@ -1,99 +1,86 @@
 use anyhow::{Context, Result};
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::PathBuf;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::SystemTime;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, SyncSender, RecvTimeoutError};
+use std::time::{Duration, Instant, SystemTime};
 
-pub const BUILD_ID: &str = "OPT01-LOGFIX-0036";
+pub const BUILD_ID: &str = "GV02-0037";
 static LOG_OK: AtomicBool = AtomicBool::new(false);
-
-struct SessionLogs {
-    stream: File,
-    frame: File,
-}
-static LOG_FILES: Mutex<Option<SessionLogs>> = Mutex::new(None);
+static DROPPED: AtomicU64 = AtomicU64::new(0);
+enum Event { Line(String, Option<String>), End(SyncSender<()>) }
+static TX: OnceLock<SyncSender<Event>> = OnceLock::new();
 
 pub fn logs_dir() -> PathBuf {
-    if cfg!(target_os = "vita") {
-        PathBuf::from("ux0:/data/opennow/logs/opt01-logfix")
-    } else {
-        PathBuf::from("opennow/logs/opt01-logfix")
-    }
+    if cfg!(target_os = "vita") { PathBuf::from("ux0:/data/opennow/logs/gv02") } else { PathBuf::from("opennow/logs/gv02") }
 }
-pub fn frame_stats_path() -> PathBuf {
-    logs_dir().join("OPT01-LOGFIX-frame.log")
-}
-pub fn build_status() -> &'static str {
-    if LOG_OK.load(Ordering::Acquire) { BUILD_ID } else { "OPT01-LOGFIX-0036 / LOG ERROR" }
-}
-fn timestamp() -> std::time::Duration {
-    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default()
-}
+pub fn frame_stats_path() -> PathBuf { logs_dir().join("GV02-frame.log") }
+pub fn build_status() -> &'static str { if LOG_OK.load(Ordering::Acquire) { BUILD_ID } else { "GV02-0037 / LOG ERROR" } }
+pub fn dropped() -> u64 { DROPPED.load(Ordering::Relaxed) }
+fn timestamp() -> Duration { SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default() }
 fn open_fresh(path: &std::path::Path) -> Result<File> {
-    OpenOptions::new().create(true).write(true).truncate(true).open(path)
-        .with_context(|| format!("cannot create {}", path.display()))
+    OpenOptions::new().create(true).write(true).truncate(true).open(path).with_context(|| format!("cannot create {}",path.display()))
 }
 pub fn init() -> Result<()> {
-    let dir = logs_dir();
-    fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
-    // Both files are opened and stamped before any UI or streaming initialization.
-    // The older build's files are untouched.
-    let mut stream = open_fresh(&dir.join("OPT01-LOGFIX-stream.log"))?;
-    let mut frame = open_fresh(&frame_stats_path())?;
-    let session = format!("{}-{}", BUILD_ID, timestamp().as_micros());
-    let header = format!("[BUILD] {BUILD_ID} session={session}\n");
-    stream.write_all(header.as_bytes())?;
-    frame.write_all(header.as_bytes())?;
-    stream.flush()?;
-    frame.flush()?;
-    {
-        let mut guard = LOG_FILES.lock().map_err(|_| anyhow::anyhow!("logger lock poisoned"))?;
-        *guard = Some(SessionLogs { stream, frame });
-    }
-    LOG_OK.store(true, Ordering::Release);
-    let default_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        let msg = format!("[FATAL PANIC] {info}");
-        // Never block on the logger if the panic happened while holding its lock.
-        if let Ok(mut guard) = LOG_FILES.try_lock() {
-            if let Some(logs) = guard.as_mut() {
-                let _ = writeln!(logs.stream, "{msg}");
-                let _ = logs.stream.flush();
+    let dir=logs_dir(); fs::create_dir_all(&dir)?;
+    let mut stream=open_fresh(&dir.join("GV02-stream.log"))?;
+    let mut frame=open_fresh(&frame_stats_path())?;
+    let session=format!("{}-{}",BUILD_ID,timestamp().as_micros());
+    let header=format!("[BUILD] {BUILD_ID} session={session}\n");
+    stream.write_all(header.as_bytes())?; frame.write_all(header.as_bytes())?;
+    stream.flush()?; frame.flush()?;
+    let (tx,rx)=mpsc::sync_channel::<Event>(256);
+    std::thread::Builder::new().name("opennow-log-writer".into()).spawn(move || {
+        let mut stream=BufWriter::with_capacity(8192,stream);
+        let mut frame=BufWriter::with_capacity(4096,frame);
+        let mut last_flush=Instant::now();
+        loop {
+            let event=rx.recv_timeout(Duration::from_millis(250));
+            let mut end=None;
+            let result=match event {
+                Ok(Event::Line(line,stats))=>stream.write_all(line.as_bytes()).and_then(|_| {
+                    if let Some(stats)=stats { writeln!(frame,"{stats}") } else { Ok(()) }
+                }),
+                Ok(Event::End(ack))=>{end=Some(ack);Ok(())},
+                Err(RecvTimeoutError::Timeout)=>Ok(()),
+                Err(RecvTimeoutError::Disconnected)=>break
+            };
+            if result.is_err() { LOG_OK.store(false,Ordering::Release); }
+            if end.is_some() || last_flush.elapsed()>=Duration::from_millis(250) {
+                let s=stream.flush(); let f=frame.flush();
+                if s.is_err() || f.is_err() { LOG_OK.store(false,Ordering::Release); }
+                last_flush=Instant::now();
             }
+            if let Some(ack)=end { let _=ack.try_send(());break; }
         }
-        default_hook(info);
-    }));
-    write_log("INFO", &format!("logger initialized build={BUILD_ID} session={session}"));
+    }).context("spawn log writer")?;
+    TX.set(tx).map_err(|_| anyhow::anyhow!("logger already initialized"))?;
+    LOG_OK.store(true,Ordering::Release);
+    let hook=std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {write_log("FATAL",&format!("{info}"));hook(info);}));
+    write_log("INFO",&format!("logger initialized build={BUILD_ID} session={session}"));
     Ok(())
 }
-fn report_failure(error: &std::io::Error) {
-    LOG_OK.store(false, Ordering::Release);
-    eprintln!("[LOG ERROR] {error}");
-}
-pub fn write_frame_stats(message: &str) {
-    write_log("FRAME", message);
-    if let Ok(mut guard) = LOG_FILES.lock() {
-        if let Some(logs) = guard.as_mut() {
-            if let Err(error) = writeln!(logs.frame, "{message}").and_then(|_| logs.frame.flush()) {
-                report_failure(&error);
-            }
-        }
+fn enqueue(event:Event) {
+    if let Some(tx)=TX.get() {
+        if tx.try_send(event).is_err() {DROPPED.fetch_add(1,Ordering::Relaxed);}
     }
 }
-pub fn write_log(level: &str, message: &str) {
-    let line = format!("[{}] [{level}] {message}\n", timestamp().as_secs());
-    eprint!("{line}");
-    if let Ok(mut guard) = LOG_FILES.lock() {
-        if let Some(logs) = guard.as_mut() {
-            if let Err(error) = logs.stream.write_all(line.as_bytes()).and_then(|_| logs.stream.flush()) {
-                report_failure(&error);
-            }
-        }
+pub fn write_frame_stats(message:&str) {
+    enqueue(Event::Line(format!("[{}] [FRAME] {message}\n",timestamp().as_secs()),Some(message.to_owned())));
+}
+pub fn write_log(level:&str,message:&str) {
+    enqueue(Event::Line(format!("[{}] [{level}] {message}\n",timestamp().as_secs()),None));
+}
+pub fn shutdown() {
+    if let Some(tx)=TX.get() {
+        let (ack,rx)=mpsc::sync_channel(1);
+        // Never stall on a full queue, even during shutdown.
+        if tx.try_send(Event::End(ack)).is_ok() { let _=rx.recv_timeout(Duration::from_secs(1)); }
     }
 }
-
 #[macro_export]
 macro_rules! log_info {
     ($($arg:tt)*) => {
