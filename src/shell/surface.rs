@@ -38,6 +38,7 @@ pub struct VitaSurface {
     video_height: u32,
     last_frame_id: u64,
     selected_timing: Option<(std::time::Instant, Option<std::time::Instant>)>,
+    last_unique_present: Option<std::time::Instant>,
     egui_painter: SdlEguiPainter,
     /// Set once the decode thread reports Bgr565 is producing blank frames (Vita3K's HLE AVCDEC
     /// gap - see `streaming::video::worker::BLANK_FRAME_FALLBACK_STREAK`).
@@ -73,6 +74,7 @@ impl VitaSurface {
             video_height: 0,
             last_frame_id: 0,
             selected_timing: None,
+            last_unique_present: None,
             egui_painter: SdlEguiPainter::default(),
             force_iyuv: false,
         })
@@ -104,6 +106,12 @@ impl VitaSurface {
         self.ensure_direct_video_output(streaming)?;
 
         let _ = latest_video;
+        self.claim_pending()
+    }
+
+    pub fn has_selected_video(&self) -> bool { self.selected_timing.is_some() }
+    pub fn claim_pending(&mut self) -> Result<()> {
+        if self.selected_timing.is_some() { return Ok(()); }
         let Some(output) = &self.direct_video_output else { return Ok(()); };
         let Some((index, generation, published_at, au_at)) = output.claim_latest() else { return Ok(()); };
         if index >= VIDEO_TEXTURE_COUNT { anyhow::bail!("invalid texture index {index}"); }
@@ -223,6 +231,7 @@ impl VitaSurface {
             textures = create_targets(PixelFormatEnum::BGR565)?;
             targets = record_targets(&mut textures)?;
         }
+        crate::log_stream!("GV03 texture_format={format:?} dimensions={width}x{height} pitch={} capacity={}",targets[0].pitch,targets[0].capacity);
         output.set_pixel_format(format);
         output.set_targets(targets);
         self.video_textures = Some(textures);
@@ -232,6 +241,7 @@ impl VitaSurface {
         self.video_height = height;
         self.last_frame_id = 0;
         self.selected_timing = None;
+        self.last_unique_present = None;
         Ok(())
     }
 
@@ -245,6 +255,7 @@ impl VitaSurface {
         self.video_height = 0;
         self.last_frame_id = 0;
         self.selected_timing = None;
+        self.last_unique_present = None;
     }
 
     pub fn draw_scene(&mut self, show_video: bool) -> Result<()> {
@@ -292,8 +303,13 @@ impl VitaSurface {
         let present_secs = present_started_at.elapsed().as_secs_f64();
         if let Some((published_at, au_at)) = self.selected_timing.take()
             && let Some(output) = &self.direct_video_output {
+            let now = std::time::Instant::now();
+            output.presented_unique.fetch_add(1, Ordering::Relaxed);
+            if let Some(previous) = self.last_unique_present.replace(now) { output.lab_present_interval.record(now.saturating_duration_since(previous)); }
             output.lab_present.record(published_at.elapsed());
             if let Some(au_at) = au_at { output.lab_pipeline.record(au_at.elapsed()); }
+        } else if self.displayed_video_texture.is_some() && let Some(output) = &self.direct_video_output {
+            output.presented_repeat.fetch_add(1, Ordering::Relaxed);
         }
         Ok(FramePaintStats {
             texture_apply_secs,

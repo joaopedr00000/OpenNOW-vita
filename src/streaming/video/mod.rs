@@ -97,6 +97,9 @@ pub struct DirectVideoOutput {
     pub lab_pipeline: lab::LabTiming,
     pub frame_ready: tokio::sync::Notify,
     pub lab_profile: AtomicU8,
+    pub presented_unique: AtomicU64,
+    pub presented_repeat: AtomicU64,
+    pub lab_present_interval: lab::LabTiming,
 }
 
 impl DirectVideoOutput {
@@ -123,6 +126,9 @@ impl DirectVideoOutput {
             lab_pipeline: lab::LabTiming::default(),
             frame_ready: tokio::sync::Notify::new(),
             lab_profile: AtomicU8::new(lab::WAKE | lab::DRAIN),
+            presented_unique: AtomicU64::new(0),
+            presented_repeat: AtomicU64::new(0),
+            lab_present_interval: lab::LabTiming::default(),
         }
     }
 

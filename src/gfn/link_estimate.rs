@@ -150,6 +150,9 @@ fn stored_ceiling() -> Option<u32> {
 
 /// The ceiling to request, from the last measured session or the default.
 pub fn ceiling_mbps() -> u32 {
+    // Experimental quality test: avoid inheriting the 8–9 Mbps ratchet from older builds.
+    // The server bandwidth estimator remains enabled. Marker restores learned ceiling.
+    if !std::path::Path::new("ux0:/data/opennow/learned-bitrate").exists() { return MAX_CEILING_MBPS; }
     let Some(raw) = stored_ceiling() else {
         return DEFAULT_CEILING_MBPS;
     };

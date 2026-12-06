@@ -227,6 +227,7 @@ pub async fn run(mut app: App) -> Result<()> {
     let mut stick_zones = crate::input::FrontStickZones::default();
     let mut was_streaming = false;
     let mut frame_stats = FrameStats::default();
+    let mut last_present = Instant::now();
     crate::logger::write_frame_stats("=== OpenNOW-vita frame stats — new session ===");
 
     loop {
@@ -453,15 +454,37 @@ pub async fn run(mut app: App) -> Result<()> {
             _ => None,
         };
         let latest_video = streaming_peer.and_then(|peer| peer.video_frame());
-        surface.sync_video_frame(streaming_peer, latest_video.as_ref())?;
         let wake_output = streaming_peer.map(|peer| peer.direct_video_output());
+        // Pace from actual picture readiness rather than independent 14/16ms UI cycles.
+        // Bound the wait so input/UI and teardown remain responsive even if video stalls.
+        let live_video = latest_video.is_some() && wake_output.is_some();
+        if live_video {
+            let earliest = last_present + Duration::from_millis(10);
+            if Instant::now() < earliest { tokio::time::sleep(earliest.saturating_duration_since(Instant::now())).await; }
+        }
+        surface.sync_video_frame(streaming_peer, latest_video.as_ref())?;
+        if live_video && let Some(output) = &wake_output {
+            let deadline = (last_present + Duration::from_millis(23)).max(Instant::now());
+            while !surface.has_selected_video() && Instant::now() < deadline {
+                // The producer may hold its lock during picture retrieval. Recheck after a
+                // short bounded timeout even when a notify permit has already been consumed.
+                let wait = deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(2));
+                tokio::select! {
+                    _ = output.frame_ready.notified() => {},
+                    _ = tokio::time::sleep(wait) => {},
+                }
+                surface.claim_pending()?;
+            }
+        }
         surface.draw_scene(latest_video.is_some())?;
         let paint_stats = surface.paint_egui(
             full_output.pixels_per_point,
             &clipped_primitives,
             &full_output.textures_delta,
         )?;
+        last_present = Instant::now();
         frame_stats.record(tick_elapsed, build_ui_elapsed, tessellate_elapsed, paint_stats);
+        if live_video { tokio::task::yield_now().await; continue; }
         let frame_deadline = loop_started_at + TARGET_FRAME_TIME;
         let remaining = frame_deadline.saturating_duration_since(Instant::now());
         if !remaining.is_zero() {

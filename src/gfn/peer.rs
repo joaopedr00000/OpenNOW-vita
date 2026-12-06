@@ -534,6 +534,7 @@ async fn run_peer(
     pc.set_local_description(answer.clone())
         .context("failed to set local description")?;
     let mut stream_settings = crate::gfn::cloudmatch::StreamSettings::for_vita();
+    stream_settings.resolution = format!("{}x{}",setup.stream_width,setup.stream_height);
     let munged_answer_sdp = crate::gfn::sdp::munge_answer_sdp(
         &answer.sdp,
         stream_settings.max_bitrate_mbps * 1000,
@@ -592,6 +593,11 @@ async fn run_peer(
     let mut rtc_lost_last: i64 = 0;
     let mut packets_received_last: u64 = 0;
     let mut media_bytes_last: u64 = 0;
+    let mut video_payload_bytes = 0u64;
+    let mut video_payload_last = 0u64;
+    let mut present_last = 0u64;
+    let mut repeat_last = 0u64;
+    let mut encoded_resolution = None;
     let mut video_stall_since: Option<Instant> = None;
     let mut video_stall_pli_sent = false;
     let mut in_stun: u64 = 0;
@@ -615,7 +621,7 @@ async fn run_peer(
     let mut lab_last_at = Instant::now();
     let mut lab_drain_caps = 0u64;
     let mut lab_started = false;
-    log_stream!("OPT01 fixed Wake+Drain; bounded decoder retries; no input oversampling");
+    log_stream!("GV03 frame-ready pacing; UDP drain 32/2ms; no extra decoder polling");
     fn classify(first_byte: Option<&u8>) -> usize {
         match first_byte {
             Some(0..=3) => 0,
@@ -785,11 +791,15 @@ async fn run_peer(
                 if !is_video {
                     continue;
                 }
+                video_payload_bytes = video_payload_bytes.saturating_add(packet.payload.len() as u64);
                 video_ssrc = Some(packet.header.ssrc);
                 let mut keyframe_requested = false;
                 let arrival_us = session_clock.elapsed().as_micros() as u64;
                 let sample_stats =
                     video_rtp.receive(&decode_worker, packet, &mut keyframe_requested, arrival_us);
+                if let Some(size) = sample_stats.encoded_resolution {
+                    if encoded_resolution != Some(size) { log_stream!("GV03 encoded_sps={}x{}",size.0,size.1); encoded_resolution=Some(size); }
+                }
                 dropped_frames_total += u64::from(sample_stats.dropped);
                 reorder_rescued_total += u64::from(sample_stats.reorder_rescued);
                 reorder_expired_total += u64::from(sample_stats.reorder_expired);
@@ -901,6 +911,13 @@ async fn run_peer(
                 stats_last_at = Instant::now();
                 let rate = |now: u64, then: u64| (now.saturating_sub(then)) as f32 / elapsed;
                 let fps = rate(frames, frames_decoded_last);
+                let presented = video_output.presented_unique.load(Ordering::Relaxed);
+                let repeated = video_output.presented_repeat.load(Ordering::Relaxed);
+                let display_fps = rate(presented,present_last);
+                let repeat_fps = rate(repeated,repeat_last);
+                present_last=presented; repeat_last=repeated;
+                let video_kbps=rate(video_payload_bytes,video_payload_last)*8.0/1000.0;
+                video_payload_last=video_payload_bytes;
                 let rtp_rate = rate(rtp_packets, rtp_packets_last);
                 let src_rate = rate(access_units_sent, access_units_last);
                 let drop_rate = rate(dropped_frames_total, dropped_frames_last);
@@ -1009,7 +1026,7 @@ async fn run_peer(
                 }
 
                 let line = format!(
-                    "fps:{fps:.0} kbps:{kbps:.0} loss:{loss_pct:.1}% rtt:{rtt_label} src:{src_rate:.0} sub:{sub:.0} qf:{qfull:.0} dec:{avg_decode_ms:.1}ms wait:{avg_wait_ms:.1}ms jit:{jitter_ms:.1}ms gc:{grace_cap_ms:.0}ms nof:{noframe:.0} err:{errs:.0} reb:{rebuilds} stall:{stalls:.0} rtp:{rtp_rate:.0} drop:{drop_rate:.0} pli:{pli_sent_count}/{rtc_pli_stat} nack:{rtc_nack}({nack_rate:.0}/s) rtx:{rtc_rtx}({rtx_rate:.0}/s) lost:{rtc_lost}(+{lost_delta}) rescue:{rescue_rate:.0}/s expire:{expire_rate:.0}/s wfk:{} in:{} pr:{}",
+                    "fps:{display_fps:.0} decfps:{fps:.0} repeat:{repeat_fps:.0} video_kbps:{video_kbps:.0} kbps:{kbps:.0} loss:{loss_pct:.1}% rtt:{rtt_label} src:{src_rate:.0} sub:{sub:.0} qf:{qfull:.0} dec:{avg_decode_ms:.1}ms wait:{avg_wait_ms:.1}ms jit:{jitter_ms:.1}ms gc:{grace_cap_ms:.0}ms nof:{noframe:.0} err:{errs:.0} reb:{rebuilds} stall:{stalls:.0} rtp:{rtp_rate:.0} drop:{drop_rate:.0} pli:{pli_sent_count}/{rtc_pli_stat} nack:{rtc_nack}({nack_rate:.0}/s) rtx:{rtc_rtx}({rtx_rate:.0}/s) lost:{rtc_lost}(+{lost_delta}) rescue:{rescue_rate:.0}/s expire:{expire_rate:.0}/s wfk:{} in:{} pr:{}",
                     u8::from(video_rtp.waiting_for_keyframe()),
                     u8::from(input_ready),
                     u8::from(partial_input_ready)
@@ -1028,6 +1045,7 @@ async fn run_peer(
                         m.decode_errors.load(Ordering::Relaxed), m.queue_full.load(Ordering::Relaxed),
                         m.retry_polls.swap(0, Ordering::Relaxed), m.retry_hits.swap(0, Ordering::Relaxed), m.lab_pts_distance.take());
                     log_stream!("GV02 au_normalized={} au_bypassed={} au_disabled={} log_dropped={} {}", m.au_normalized.load(Ordering::Relaxed), m.au_bypassed.load(Ordering::Relaxed), m.au_normalization_disabled.load(Ordering::Relaxed), crate::logger::dropped(), native_pad::stats());
+                    log_stream!("GV03 presented_total={presented} repeated_total={repeated} interval={} video_payload_kbps={video_kbps:.0}",video_output.lab_present_interval.take());
                     log_stream!("GV02 {}", crate::streaming::audio::stats_line());
                     log_stream!("LAB01 window_ms={window_ms} au_queue={} submit={} get_picture={} picture_ready={} target_acquire={} publish_to_select={} input_enqueue_to_channel={} input_coalesced={} input_send_errors={}",
                         m.lab_queue.take(), m.lab_submit.take(), m.lab_picture.take(),
@@ -1128,7 +1146,7 @@ async fn run_peer(
             ingress.clear();
             ingress.extend_from_slice(&buf[..n]);
             pc.handle_read(TaggedBytesMut {
-                now: drain_now,
+                now: Instant::now(),
                 transport: TransportContext {
                     local_addr,
                     peer_addr,
@@ -1142,7 +1160,7 @@ async fn run_peer(
             }
             // Return to command processing regularly under a burst of media packets.
             if video_output.lab_profile.load(Ordering::Relaxed) & crate::streaming::video::lab::DRAIN != 0
-                && (drained >= 16 || drain_now.elapsed() >= Duration::from_millis(1)) {
+                && (drained >= 32 || drain_now.elapsed() >= Duration::from_millis(2)) {
                 lab_drain_caps += 1;
                 break;
             }
