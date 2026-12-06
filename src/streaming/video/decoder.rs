@@ -334,6 +334,7 @@ mod vita {
         uses_internal: bool,
         pending_public_au: Option<Vec<u8>>,
         lab_returned_pts: Option<u64>,
+        logged_picture_layout: bool,
         width: u32,
         height: u32,
         decoder_timeout: i32,
@@ -420,6 +421,7 @@ mod vita {
                     uses_internal,
                     pending_public_au: None,
                     lab_returned_pts: None,
+                    logged_picture_layout: false,
                     width: config.output_width,
                     height: config.output_height,
                     decoder_timeout: 0,
@@ -568,6 +570,13 @@ mod vita {
             }
         }
 
+        fn log_picture_layout(&mut self,picture:&SceAvcdecPicture) {
+            if self.logged_picture_layout {return;}
+            self.logged_picture_layout=true;
+            let frame=&picture.frame;
+            crate::log_stream!("GV04 picture width={} height={} pitch={} visible={}x{} crop={}/{}/{}/{} pixel_type={}",frame.frameWidth,frame.frameHeight,frame.framePitch,frame.horizontalSize,frame.verticalSize,frame.frameCropLeftOffset,frame.frameCropRightOffset,frame.frameCropTopOffset,frame.frameCropBottomOffset,frame.pixelType);
+        }
+
         fn get_picture_internal(
             &mut self,
             direct_target: VideoTextureTarget,
@@ -601,6 +610,7 @@ mod vita {
                 if array_picture.numOfOutput == 0 {
                     return Ok(None);
                 }
+                self.log_picture_layout(&picture);
 
                 let returned_pts =
                     ((picture.info.pts.upper as u64) << 32) | picture.info.pts.lower as u64;
@@ -651,6 +661,7 @@ mod vita {
                 if array_picture.numOfOutput == 0 {
                     return Ok(None);
                 }
+                self.log_picture_layout(&picture);
 
                 let actual = ((picture.info.pts.upper as u64) << 32) | picture.info.pts.lower as u64;
                 if actual != 0 && actual <= input_pts && actual % AU_PTS_STEP == 0 { self.lab_returned_pts = Some(actual); }

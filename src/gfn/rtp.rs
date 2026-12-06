@@ -1,4 +1,5 @@
 
+mod h264_integrity;
 use crate::streaming::video::VideoDecodeWorker;
 use h264_reader::annexb::AnnexBReader;
 use h264_reader::nal::sps::SeqParameterSet;
@@ -122,6 +123,9 @@ pub struct VideoRtp {
     last_frame_timestamp: Option<u32>,
     source_frame_duration_us: Option<u64>,
     damage_score: u8,
+    strict_recovery: bool,
+    invalid_payloads: u64,
+    strict_resyncs: u64,
     decode_width: u32,
     decode_height: u32,
     stream_too_large: bool,
@@ -213,6 +217,10 @@ impl PendingVideoFrame {
             return FrameAssembly::Pending;
         }
 
+        if !h264_integrity::valid_au(order.iter().map(|&i| self.packets[i].payload.as_ref())) {
+            // A contiguous sequence is not sufficient: a fragmented NAL must also end.
+            return FrameAssembly::Invalid;
+        }
         *depacketizer = H264Packet::default();
         let payload_bytes: usize = order
             .iter()
@@ -242,6 +250,8 @@ impl PendingVideoFrame {
 }
 
 impl VideoRtp {
+    pub fn set_strict_recovery(&mut self, enabled: bool) { self.strict_recovery = enabled; }
+    pub fn integrity_stats(&self) -> (u64,u64) { (self.invalid_payloads,self.strict_resyncs) }
     pub fn new(decode_width: u32, decode_height: u32) -> Self {
         Self {
             depacketizer: H264Packet::default(),
@@ -257,6 +267,9 @@ impl VideoRtp {
             last_frame_timestamp: None,
             source_frame_duration_us: None,
             damage_score: 0,
+            strict_recovery: false,
+            invalid_payloads: 0,
+            strict_resyncs: 0,
             decode_width,
             decode_height,
             stream_too_large: false,
@@ -392,6 +405,7 @@ impl VideoRtp {
                 return stats;
             }
             FrameAssembly::Invalid => {
+                self.invalid_payloads = self.invalid_payloads.saturating_add(1);
                 self.next_sequence = None;
                 *keyframe_requested = true;
                 self.record_damage(sink);
@@ -603,6 +617,13 @@ impl VideoRtp {
             return;
         }
 
+        if self.strict_recovery {
+            self.strict_resyncs = self.strict_resyncs.saturating_add(1);
+            sink.begin_resync();
+            self.waiting_for_keyframe = true;
+            self.damage_score = 0;
+            return;
+        }
         self.damage_score = self.damage_score.saturating_add(1);
         let source_fps = self
             .source_frame_duration_us
@@ -813,6 +834,20 @@ mod tests {
         );
     }
 
+    #[test]
+    fn strict_recovery_drops_parked_dependent_frame() {
+        let sink=FakeSink::new();
+        let mut rtp=VideoRtp::new(960,544);
+        rtp.set_strict_recovery(true);
+        let mut pli=false;
+        rtp.receive_into(&sink,pkt(1,90000,false),&mut pli,1000);
+        rtp.receive_into(&sink,pkt(3,180000,true),&mut pli,1200);
+        let deadline=rtp.reorder_deadline_us().unwrap();
+        rtp.expire_reorder_grace_if_due(&sink,&mut pli,deadline);
+        assert!(pli && rtp.waiting_for_keyframe());
+        assert_eq!(sink.submitted.borrow().len(),0);
+        assert_eq!(rtp.integrity_stats().1,1);
+    }
     #[test]
     fn queue_full_does_not_request_keyframe() {
         let sink = FakeSink::new();

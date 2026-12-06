@@ -150,11 +150,12 @@ impl VitaSurface {
             };
             Ok([create_one()?, create_one()?, create_one()?])
         };
-        let want_32_bit = crate::gfn::stream_prefs::color_depth()
+        let force_rgb565 = !force_iyuv && std::path::Path::new("ux0:/data/opennow/rgb565-video").exists();
+        let want_32_bit = !force_rgb565 && crate::gfn::stream_prefs::color_depth()
             == crate::gfn::stream_prefs::ColorDepth::ThirtyTwoBit;
         // NV12 first: the decoder skips RGB conversion and the GPU does colour + scaling
         // (turbo-green-vita measured this as its biggest decode-throughput win)
-        let nv12 = (!force_iyuv
+        let nv12 = (!force_rgb565 && !force_iyuv
             && self.canvas.info().texture_formats.contains(&PixelFormatEnum::NV12))
         .then(|| create_targets(PixelFormatEnum::NV12))
         .transpose()
