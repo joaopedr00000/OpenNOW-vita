@@ -576,7 +576,7 @@ async fn run_peer(
     }));
 
     let mut video_rtp = crate::gfn::rtp::VideoRtp::new(setup.stream_width, setup.stream_height);
-    let strict = !std::path::Path::new("ux0:/data/opennow/relaxed-recovery").exists();
+    let strict = std::path::Path::new("ux0:/data/opennow/strict-recovery").exists() && !std::path::Path::new("ux0:/data/opennow/relaxed-recovery").exists();
     video_rtp.set_strict_recovery(strict);
     log_stream!("GV04 strict_recovery={strict}");
     let mut buf = vec![0u8; 2000];
@@ -1050,6 +1050,7 @@ async fn run_peer(
                     log_stream!("GV02 au_normalized={} au_bypassed={} au_disabled={} log_dropped={} {}", m.au_normalized.load(Ordering::Relaxed), m.au_bypassed.load(Ordering::Relaxed), m.au_normalization_disabled.load(Ordering::Relaxed), crate::logger::dropped(), native_pad::stats());
                     let (invalid_payloads,strict_resyncs)=video_rtp.integrity_stats();
                     log_stream!("GV04 invalid_payloads={invalid_payloads} strict_resyncs={strict_resyncs}");
+                    log_stream!("GV05 direct_wakes={} handoff=reserved_unlocked",video_output.direct_wakes.load(Ordering::Relaxed));
                     log_stream!("GV03 presented_total={presented} repeated_total={repeated} interval={} video_payload_kbps={video_kbps:.0}",video_output.lab_present_interval.take());
                     log_stream!("GV02 {}", crate::streaming::audio::stats_line());
                     log_stream!("LAB01 window_ms={window_ms} au_queue={} submit={} get_picture={} picture_ready={} target_acquire={} publish_to_select={} input_enqueue_to_channel={} input_coalesced={} input_send_errors={}",

@@ -7,17 +7,17 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender, RecvTimeoutError};
 use std::time::{Duration, Instant, SystemTime};
 
-pub const BUILD_ID: &str = "GV04-0039";
+pub const BUILD_ID: &str = "GV05-0040";
 static LOG_OK: AtomicBool = AtomicBool::new(false);
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 enum Event { Line(String, Option<String>), End(SyncSender<()>) }
 static TX: OnceLock<SyncSender<Event>> = OnceLock::new();
 
 pub fn logs_dir() -> PathBuf {
-    if cfg!(target_os = "vita") { PathBuf::from("ux0:/data/opennow/logs/gv04") } else { PathBuf::from("opennow/logs/gv04") }
+    if cfg!(target_os = "vita") { PathBuf::from("ux0:/data/opennow/logs/gv05") } else { PathBuf::from("opennow/logs/gv05") }
 }
-pub fn frame_stats_path() -> PathBuf { logs_dir().join("GV04-frame.log") }
-pub fn build_status() -> &'static str { if LOG_OK.load(Ordering::Acquire) { BUILD_ID } else { "GV04-0039 / LOG ERROR" } }
+pub fn frame_stats_path() -> PathBuf { logs_dir().join("GV05-frame.log") }
+pub fn build_status() -> &'static str { if LOG_OK.load(Ordering::Acquire) { BUILD_ID } else { "GV05-0040 / LOG ERROR" } }
 pub fn dropped() -> u64 { DROPPED.load(Ordering::Relaxed) }
 fn timestamp() -> Duration { SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default() }
 fn open_fresh(path: &std::path::Path) -> Result<File> {
@@ -25,7 +25,7 @@ fn open_fresh(path: &std::path::Path) -> Result<File> {
 }
 pub fn init() -> Result<()> {
     let dir=logs_dir(); fs::create_dir_all(&dir)?;
-    let mut stream=open_fresh(&dir.join("GV04-stream.log"))?;
+    let mut stream=open_fresh(&dir.join("GV05-stream.log"))?;
     let mut frame=open_fresh(&frame_stats_path())?;
     let session=format!("{}-{}",BUILD_ID,timestamp().as_micros());
     let header=format!("[BUILD] {BUILD_ID} session={session}\n");

@@ -170,6 +170,11 @@ impl VitaSurface {
                 );
             }
             format = VideoPixelFormat::Nv12;
+            let mut textures = textures;
+            let luma = (width * height) as usize;
+            let mut neutral = vec![128u8; luma * 3 / 2];
+            neutral[..luma].fill(16);
+            for texture in &mut textures { texture.update(None, &neutral, width as usize).map_err(anyhow::Error::msg).context("initialize NV12 texture")?; }
             textures
         } else if force_iyuv {
             format = VideoPixelFormat::Iyuv;
@@ -222,7 +227,7 @@ impl VitaSurface {
         let mut targets = record_targets(&mut textures)?;
         if !force_iyuv
             && matches!(format, VideoPixelFormat::Iyuv | VideoPixelFormat::Nv12)
-            && targets.iter().any(|target| target.pitch != width)
+            && targets.iter().any(|target| target.pitch != width || target.capacity < width.saturating_mul(height).saturating_mul(3)/2)
         {
             eprintln!(
                 "{format:?} texture pitch {} != width {width}; using BGR565",

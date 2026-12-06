@@ -484,7 +484,32 @@ pub async fn run(mut app: App) -> Result<()> {
         )?;
         last_present = Instant::now();
         frame_stats.record(tick_elapsed, build_ui_elapsed, tessellate_elapsed, paint_stats);
-        if live_video { tokio::task::yield_now().await; continue; }
+        if live_video {
+            // At most one B429 direct wake with an already consumed overlay.
+            let fast_deadline = loop_started_at + TARGET_FRAME_TIME;
+            if full_output.textures_delta.set.is_empty() && full_output.textures_delta.free.is_empty()
+                && let Some(output) = &wake_output
+                && Instant::now() < fast_deadline {
+                let earliest = last_present + Duration::from_millis(8);
+                if earliest < fast_deadline {
+                    if Instant::now() < earliest { tokio::time::sleep(earliest.saturating_duration_since(Instant::now())).await; }
+                    while Instant::now() < fast_deadline {
+                        surface.claim_pending()?;
+                        if surface.has_selected_video() {
+                            surface.draw_scene(true)?;
+                            let fast = surface.paint_egui(full_output.pixels_per_point, &clipped_primitives, &egui::TexturesDelta::default())?;
+                            last_present = Instant::now();
+                            output.direct_wakes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            frame_stats.record(Duration::ZERO, Duration::ZERO, Duration::ZERO, fast);
+                            break;
+                        }
+                        let wait = fast_deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(2));
+                        tokio::select! { _ = output.frame_ready.notified()=>{}, _=tokio::time::sleep(wait)=>{} }
+                    }
+                }
+            }
+            tokio::task::yield_now().await; continue;
+        }
         let frame_deadline = loop_started_at + TARGET_FRAME_TIME;
         let remaining = frame_deadline.saturating_duration_since(Instant::now());
         if !remaining.is_zero() {

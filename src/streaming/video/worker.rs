@@ -380,9 +380,7 @@ fn drain_picture(
         return;
     }
 
-    let Some(pixel_format) = direct_output.pixel_format() else {
-        return;
-    };
+    if direct_output.pixel_format().is_none() { return; }
 
     let target_started = Instant::now();
     let target = direct_output.try_lock_decode_target();
@@ -393,6 +391,7 @@ fn drain_picture(
         output_state.picture_pending = true;
         return;
     };
+    let pixel_format = direct_target.format();
     metrics.target_wait_us.fetch_add(target_elapsed.as_micros() as u64, Ordering::Relaxed);
     metrics.target_wait_calls.fetch_add(1, Ordering::Relaxed);
 

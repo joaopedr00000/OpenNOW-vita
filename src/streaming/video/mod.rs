@@ -15,8 +15,8 @@ pub use memory::reserve_decoder_cdram;
 pub use worker::VideoDecodeWorker;
 
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::sync::{Condvar, Mutex};
+use std::time::Instant;
 
 /// How many reference frames the Vita's hardware decoder is initialized to retain.
 pub const AVCDEC_NUM_REF_FRAMES: u32 = 1;
@@ -33,8 +33,6 @@ pub enum VideoPixelFormat {
     Rgba8888,
     Nv12,
 }
-
-const MAX_PENDING_TEXTURE_WAIT: Duration = Duration::from_millis(34);
 
 /// How many textures the decoder and the render thread pass between them.
 ///
@@ -64,6 +62,7 @@ struct DirectVideoOutputState {
     replaced: u64,
     /// Handed out to the decode thread and being written into right now.
     writing: Option<usize>,
+    retiring: bool,
     next_generation: u64,
 }
 
@@ -99,6 +98,7 @@ pub struct DirectVideoOutput {
     pub lab_profile: AtomicU8,
     pub presented_unique: AtomicU64,
     pub presented_repeat: AtomicU64,
+    pub direct_wakes: AtomicU64,
     pub lab_present_interval: lab::LabTiming,
 }
 
@@ -113,6 +113,7 @@ impl DirectVideoOutput {
                 pending_au_at: None,
                 replaced: 0,
                 writing: None,
+                retiring: false,
                 next_generation: 0,
             }),
             frame_displayed: Condvar::new(),
@@ -128,6 +129,7 @@ impl DirectVideoOutput {
             lab_profile: AtomicU8::new(lab::WAKE | lab::DRAIN),
             presented_unique: AtomicU64::new(0),
             presented_repeat: AtomicU64::new(0),
+            direct_wakes: AtomicU64::new(0),
             lab_present_interval: lab::LabTiming::default(),
         }
     }
@@ -165,7 +167,10 @@ impl DirectVideoOutput {
 
     pub fn set_targets(&self, targets: [VideoTextureTarget; VIDEO_TEXTURE_COUNT]) {
         if let Ok(mut state) = self.state.lock() {
+            state.retiring = true;
+            let mut state = self.frame_displayed.wait_while(state, |s| s.writing.is_some()).unwrap_or_else(|e|e.into_inner());
             state.targets = Some(targets);
+            state.retiring = false;
             state.displayed = None;
             state.pending = None;
             state.pending_published_at = None;
@@ -176,7 +181,10 @@ impl DirectVideoOutput {
 
     pub fn clear_targets(&self) {
         if let Ok(mut state) = self.state.lock() {
+            state.retiring = true;
+            let mut state = self.frame_displayed.wait_while(state, |s| s.writing.is_some()).unwrap_or_else(|e|e.into_inner());
             state.targets = None;
+            state.retiring = false;
             state.displayed = None;
             state.pending = None;
             state.pending_published_at = None;
@@ -190,6 +198,7 @@ impl DirectVideoOutput {
     pub fn claim_latest(&self) -> Option<(usize, u64, Instant, Option<Instant>)> {
         // Do not stall the render thread behind a hardware picture retrieval.
         let mut state = self.state.try_lock().ok()?;
+        if state.retiring || state.targets.is_none() { return None; }
         let (index, generation) = state.pending?;
         let published_at = state.pending_published_at.take()?;
         let au_at = state.pending_au_at.take();
@@ -202,97 +211,64 @@ impl DirectVideoOutput {
     }
 
     pub fn has_pending(&self) -> bool {
-        self.state.try_lock().map(|state| state.pending.is_some()).unwrap_or(false)
+        self.state.try_lock().map(|state| !state.retiring && state.pending.is_some()).unwrap_or(false)
     }
 
     pub fn take_replaced(&self) -> u64 {
         self.state.lock().map(|mut state| std::mem::take(&mut state.replaced)).unwrap_or(0)
     }
 
-    /// Blocks (bounded by `MAX_PENDING_TEXTURE_WAIT`) until a texture is free to write into.
-    #[allow(dead_code)]
-    pub fn lock_decode_target(
-        &self,
-        stalls: &AtomicU64,
-    ) -> Option<DirectVideoTargetGuard<'_>> {
-        let mut state = self.state.lock().ok()?;
-        if state.free_slot().is_none() {
-            let (waited_state, timeout) = self
-                .frame_displayed
-                .wait_timeout_while(state, MAX_PENDING_TEXTURE_WAIT, |state| {
-                    state.targets.is_some() && state.free_slot().is_none()
-                })
-                .ok()?;
-            if timeout.timed_out() {
-                stalls.fetch_add(1, Ordering::Relaxed);
-            }
-            state = waited_state;
-        }
-        let targets = state.targets?;
-        // On timeout there is still no free slot, so fall back to overwriting the undisplayed
-        // pending frame - dropping a decoded frame beats dropping an access unit, which would cost
-        // reference frames and force a resync.
-        let index = match state.free_slot() {
-            Some(index) => index,
-            None => state.pending.map(|(index, _)| index)?,
-        };
-        state.writing = Some(index);
-        Some(DirectVideoTargetGuard {
-            state,
-            target: targets[index],
-            index,
-            published: false,
-        })
-    }
-
+    // B429: reserve while locked, then release the mutex during AVCDEC.
+    // Teardown waits for the reservation; pending/displayed slots are never written.
     pub fn try_lock_decode_target(&self) -> Option<DirectVideoTargetGuard<'_>> {
-        let mut state = self.state.lock().ok()?;
+        let mut state = self.state.try_lock().ok()?;
+        if state.retiring || state.writing.is_some() { return None; }
         let targets = state.targets?;
         let index = state.free_slot()?;
+        let format = self.pixel_format()?;
         state.writing = Some(index);
-        Some(DirectVideoTargetGuard {
-            state,
-            target: targets[index],
-            index,
-            published: false,
-        })
+        drop(state);
+        Some(DirectVideoTargetGuard { output:self, target:targets[index], index, format, active:true })
     }
 }
-
 pub struct DirectVideoTargetGuard<'a> {
-    state: MutexGuard<'a, DirectVideoOutputState>,
+    output: &'a DirectVideoOutput,
     target: VideoTextureTarget,
     index: usize,
-    published: bool,
+    format: VideoPixelFormat,
+    active: bool,
 }
-
 impl Drop for DirectVideoTargetGuard<'_> {
     fn drop(&mut self) {
-        // The decode path abandons a guard without publishing whenever the access unit turns out
-        // to be stale. Releasing the slot here keeps that from permanently retiring a texture.
-        if !self.published {
-            self.state.writing = None;
+        if self.active {
+            let mut state=self.output.state.lock().unwrap_or_else(|e|e.into_inner());
+            debug_assert_eq!(state.writing,Some(self.index));
+            state.writing=None;
+            drop(state);
+            self.output.frame_displayed.notify_all();
         }
     }
 }
-
 impl DirectVideoTargetGuard<'_> {
-    pub fn target(&self) -> VideoTextureTarget {
-        self.target
-    }
-
+    pub fn target(&self) -> VideoTextureTarget { self.target }
+    pub fn format(&self) -> VideoPixelFormat { self.format }
     pub fn publish(mut self, au_at: Option<Instant>) -> (usize, u64) {
-        self.state.next_generation = self.state.next_generation.wrapping_add(1);
-        let generation = self.state.next_generation;
-        if self.state.pending.is_some() {
-            self.state.replaced = self.state.replaced.saturating_add(1);
+        let mut state=self.output.state.lock().unwrap_or_else(|e|e.into_inner());
+        debug_assert_eq!(state.writing,Some(self.index));
+        state.next_generation=state.next_generation.wrapping_add(1);
+        let generation=state.next_generation;
+        if !state.retiring {
+            if state.pending.is_some() { state.replaced=state.replaced.saturating_add(1); }
+            state.pending=Some((self.index,generation));
+            state.pending_au_at=au_at;
+            state.pending_published_at=Some(Instant::now());
         }
-        self.state.pending = Some((self.index, generation));
-        self.state.pending_au_at = au_at;
-        self.state.pending_published_at = Some(Instant::now());
-        self.state.writing = None;
-        self.published = true;
-        (self.index, generation)
+        state.writing=None;
+        self.active=false;
+        drop(state);
+        self.output.frame_displayed.notify_all();
+        self.output.frame_ready.notify_one();
+        (self.index,generation)
     }
 }
 
