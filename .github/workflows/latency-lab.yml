@@ -1,0 +1,32 @@
+name: OpenNOW Latency Lab 0.1
+
+on:
+  push:
+    branches: ['lab/latency-0.1']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/vita-rust/vitasdk-rs:latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test timing windows on host
+        run: |
+          rustc --edition=2024 --test src/streaming/video/lab.rs -o /tmp/opennow-lab-test
+          /tmp/opennow-lab-test
+      - name: Build experimental VPK (no release)
+        env:
+          RUSTFLAGS: "-C target-feature=-neon"
+        run: cargo vita build vpk --release
+      - name: Prepare test artifact
+        run: cp target/armv7-sony-vita-newlibeabihf/release/opennow-vita.vpk OpenNOW-Latency-Lab-0.1.vpk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OpenNOW-Latency-Lab-0.1
+          path: OpenNOW-Latency-Lab-0.1.vpk
+          retention-days: 7
+          if-no-files-found: error
