@@ -609,10 +609,8 @@ async fn run_peer(
     let mut lab_input_send_errors = 0u64;
     let mut lab_last_at = Instant::now();
     let mut lab_drain_caps = 0u64;
-    let mut lab_phase = 0usize;
-    let mut lab_window = 0usize;
     let mut lab_started = false;
-    log_stream!("LABDEF waiting for video; 10 phases x 6 windows; first window warmup");
+    log_stream!("OPT01 fixed Wake+Drain; bounded decoder retries; no input oversampling");
     fn classify(first_byte: Option<&u8>) -> usize {
         match first_byte {
             Some(0..=3) => 0,
@@ -1016,17 +1014,14 @@ async fn run_peer(
                 if !lab_started && frames > 0 {
                     lab_started = true;
                     lab_last_at = Instant::now();
-                    log_stream!("LABDEF START phase=1/10 profile=fixed");
+                    log_stream!("OPT01 START; fixed optimization profile");
                 }
                 if lab_started && lab_last_at.elapsed() >= Duration::from_secs(5) {
                     let window_ms = lab_last_at.elapsed().as_millis();
                     lab_last_at = Instant::now();
-                    use crate::streaming::video::lab::{PROFILES, WINDOWS_PER_PHASE, profile_name};
-                    let profile = video_output.lab_profile.load(Ordering::Relaxed);
-                    let active = lab_phase < PROFILES.len();
-                    log_stream!("LABDEF window phase={} index={} profile={} active={} warmup={} rtt_ms={rtt_label} fps={fps:.0} kbps={kbps:.0} jitter_ms={jitter_ms:.1} pli_total={pli_sent_count} dropped_total={dropped_frames_total} decoder_errors_total={} queue_full_total={}",
-                        lab_phase + 1, lab_window + 1, profile_name(profile), u8::from(active), u8::from(lab_window == 0),
-                        m.decode_errors.load(Ordering::Relaxed), m.queue_full.load(Ordering::Relaxed));
+                    log_stream!("OPT01 window_ms={window_ms} rtt_ms={rtt_label} fps={fps:.0} kbps={kbps:.0} jitter_ms={jitter_ms:.1} pli_total={pli_sent_count} dropped_total={dropped_frames_total} decoder_errors_total={} queue_full_total={} retry_polls={} retry_hits={} pts_distance_milli_au={}",
+                        m.decode_errors.load(Ordering::Relaxed), m.queue_full.load(Ordering::Relaxed),
+                        m.retry_polls.swap(0, Ordering::Relaxed), m.retry_hits.swap(0, Ordering::Relaxed), m.lab_pts_distance.take());
                     log_stream!("LAB01 window_ms={window_ms} au_queue={} submit={} get_picture={} picture_ready={} target_acquire={} publish_to_select={} input_enqueue_to_channel={} input_coalesced={} input_send_errors={}",
                         m.lab_queue.take(), m.lab_submit.take(), m.lab_picture.take(),
                         m.lab_picture_ready.take(), m.lab_target.take(), video_output.lab_select.take(),
@@ -1036,20 +1031,7 @@ async fn run_peer(
                     lab_input_coalesced = 0;
                     lab_input_send_errors = 0;
                     lab_drain_caps = 0;
-                    if active {
-                        lab_window += 1;
-                        if lab_window >= WINDOWS_PER_PHASE {
-                            lab_window = 0;
-                            lab_phase += 1;
-                            if let Some(&next) = PROFILES.get(lab_phase) {
-                                video_output.lab_profile.store(next, Ordering::Relaxed);
-                                log_stream!("LABDEF START phase={}/10 profile={}", lab_phase + 1, profile_name(next));
-                            } else {
-                                video_output.lab_profile.store(0, Ordering::Relaxed);
-                                log_stream!("LABDEF COMPLETE; fixed cadence restored; copy logs");
-                            }
-                        }
-                    }
+
                 }
 
                 if frames == 0 {

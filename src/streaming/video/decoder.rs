@@ -202,6 +202,7 @@ mod vita {
             let low_delay_ret = unsafe {
                 sceAvcdecSetLowDelayModeNongameapp(SCE_VIDEODEC_TYPE_HW_AVCDEC, AVCDEC_DELAY_MODE_LOW)
             };
+            crate::log_stream!("OPT01 avcdec_low_delay_result={low_delay_ret:#x}");
             if low_delay_ret < 0 {
                 eprintln!("sceAvcdecSetLowDelayModeNongameapp failed: {low_delay_ret:#x}; continuing");
             }
@@ -473,6 +474,7 @@ mod vita {
         }
 
         pub fn lab_picture_pts(&self) -> Option<u64> { self.lab_returned_pts }
+        pub fn supports_picture_poll(&self) -> bool { self.uses_internal }
 
         fn picture_layout(
             &self,
@@ -667,6 +669,7 @@ impl HwVideoDecoder {
         0
     }
     pub fn lab_picture_pts(&self) -> Option<u64> { None }
+    pub fn supports_picture_poll(&self) -> bool { false }
 
     pub fn submit_access_unit(&mut self, _access_unit: &[u8]) -> Result<()> {
         anyhow::bail!("hardware H.264 decoder is only available on the PS Vita target")

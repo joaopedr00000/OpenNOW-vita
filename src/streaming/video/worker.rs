@@ -19,6 +19,8 @@ use std::time::{Duration, Instant};
 const AU_QUEUE_CAP: usize = 6;
 const AU_QUEUE_FLOOR: usize = 1;
 const PICTURE_POLL_INTERVAL: Duration = Duration::from_millis(1);
+// Bounded extra polls only after a fresh AU; do not spin on reorder-held pictures.
+const EMPTY_POLL_RETRIES: u8 = 2;
 
 const BLANK_FRAME_FALLBACK_STREAK: u32 = 30;
 const BLANK_FRAME_SAMPLE_BYTES: usize = 512;
@@ -49,6 +51,8 @@ struct DecoderOutputState {
     blank_streak: u32,
     blank_check_active: bool,
     picture_pending: bool,
+    empty_retries: u8,
+    retrying_empty: bool,
     // Bounded PTS -> (AU enqueue time, decoder submission start).
     pts_times: VecDeque<(u64, Instant, Instant)>,
 }
@@ -316,6 +320,8 @@ fn submit_queued_access_unit(
                 output_state.pts_times.push_back((pts, access_unit.enqueued_at, submit_started));
             }
             output_state.picture_pending = true;
+            output_state.empty_retries = EMPTY_POLL_RETRIES;
+            output_state.retrying_empty = false;
         }
         Ok(Err(error)) => {
             eprintln!("H264 AU submit error, recreating decoder: {error:#}");
@@ -380,6 +386,8 @@ fn drain_picture(
     metrics.target_wait_us.fetch_add(target_elapsed.as_micros() as u64, Ordering::Relaxed);
     metrics.target_wait_calls.fetch_add(1, Ordering::Relaxed);
 
+    let retry = output_state.retrying_empty;
+    if retry { metrics.retry_polls.fetch_add(1, Ordering::Relaxed); }
     let picture_started = Instant::now();
     let picture_result = catch_unwind(AssertUnwindSafe(|| {
         decoder_instance.get_picture(direct_target.target(), pixel_format)
@@ -390,6 +398,8 @@ fn drain_picture(
     match picture_result {
         Ok(Ok(Some(returned_pts))) => {
             metrics.lab_picture_ready.record(picture_elapsed);
+            if retry { metrics.retry_hits.fetch_add(1, Ordering::Relaxed); }
+            output_state.retrying_empty = false;
             if output_state.blank_check_active
                 && matches!(
                     pixel_format,
@@ -423,6 +433,11 @@ fn drain_picture(
             }
             output_state.latest_published_pts = returned_pts;
             let actual_pts = decoder_instance.lab_picture_pts();
+            if let Some(pts) = actual_pts {
+                let distance = decoder_instance.submitted_sequence().saturating_sub(pts / AU_PTS_STEP);
+                // Histogram uses integer microseconds as a generic bucket; encode 1 AU as 1000us.
+                metrics.lab_pts_distance.record(Duration::from_millis(distance));
+            }
             let matched = actual_pts.and_then(|actual| output_state.pts_times.iter().position(|(pts, _, _)| *pts == actual))
                 .and_then(|i| output_state.pts_times.remove(i));
             let au_at = matched.map(|(_, au_at, submitted_at)| {
@@ -446,7 +461,14 @@ fn drain_picture(
         }
         Ok(Ok(None)) => {
             metrics.no_frame.fetch_add(1, Ordering::Relaxed);
-            output_state.picture_pending = false;
+            if decoder_instance.supports_picture_poll() && output_state.empty_retries > 0 && !output_state.pts_times.is_empty() {
+                output_state.empty_retries -= 1;
+                output_state.retrying_empty = true;
+                output_state.picture_pending = true;
+            } else {
+                output_state.retrying_empty = false;
+                output_state.picture_pending = false;
+            }
         }
         Ok(Err(error)) => {
             eprintln!("H264 get_picture error, recreating decoder: {error:#}");

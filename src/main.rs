@@ -31,7 +31,7 @@ fn main() -> anyhow::Result<()> {
     if let Err(e) = logger::init() {
         eprintln!("Failed to initialize logger: {e}");
     }
-    log_info!("OpenNOW-vita starting up (Latency Lab Definitive 1.0)");
+    log_info!("OpenNOW-vita starting up (Latency Optimized Test 0.1)");
 
     let _performance = power::PerformanceMode::engage();
     thread_affinity::pin_current_thread(thread_affinity::VitaCore::Render, "shell");

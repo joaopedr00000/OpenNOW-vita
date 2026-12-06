@@ -226,8 +226,6 @@ pub async fn run(mut app: App) -> Result<()> {
     let mut rear_touch = RearTouchTriggers::default();
     let mut stick_zones = crate::input::FrontStickZones::default();
     let mut was_streaming = false;
-    let mut last_pad: Option<crate::gfn::input_protocol::GamepadInput> = None;
-    let mut last_pad_at = Instant::now();
     let mut frame_stats = FrameStats::default();
     crate::logger::reset_frame_stats_log();
     crate::logger::write_frame_stats("=== OpenNOW-vita frame stats — new session ===");
@@ -363,17 +361,13 @@ pub async fn run(mut app: App) -> Result<()> {
             // memory card and this runs 60 times a second.
             if streaming_peer.is_some() != was_streaming {
                 was_streaming = streaming_peer.is_some();
-                last_pad = None;
                 if was_streaming {
                     rear_touch.reload_intensity();
                     stick_zones.reload_enabled();
                 }
             }
             if let (Some(peer), Some(active_controller)) = (streaming_peer, controller.as_ref()) {
-                let pad = gamepad_snapshot(active_controller, &rear_touch, &stick_zones);
-                peer.send_gamepad(pad);
-                last_pad = Some(pad);
-                last_pad_at = Instant::now();
+                peer.send_gamepad(gamepad_snapshot(active_controller, &rear_touch, &stick_zones));
                 crate::input::stick_zone_stats::record_clicks(
                     stick_zones.left_stick_click(),
                     stick_zones.right_stick_click(),
@@ -472,7 +466,7 @@ pub async fn run(mut app: App) -> Result<()> {
         let frame_deadline = loop_started_at + TARGET_FRAME_TIME;
         let remaining = frame_deadline.saturating_duration_since(Instant::now());
         if !remaining.is_zero() {
-            use crate::streaming::video::lab::{WAKE, INPUT};
+            use crate::streaming::video::lab::WAKE;
             use std::sync::atomic::Ordering;
             if let Some(output) = wake_output {
                 let profile = output.lab_profile.load(Ordering::Relaxed);
@@ -481,7 +475,6 @@ pub async fn run(mut app: App) -> Result<()> {
                     let now = Instant::now();
                     if profile & WAKE != 0 && now >= earliest && output.has_pending() { break; }
                     let mut left = frame_deadline.saturating_duration_since(now);
-                    if profile & INPUT != 0 { left = left.min(Duration::from_millis(4)); }
                     if profile & WAKE != 0 && now < earliest {
                         left = left.min(earliest.saturating_duration_since(now));
                     }
@@ -491,19 +484,7 @@ pub async fn run(mut app: App) -> Result<()> {
                             _ = tokio::time::sleep(left) => {},
                         }
                     } else { tokio::time::sleep(left).await; }
-                    if profile & INPUT != 0 && last_pad_at.elapsed() >= Duration::from_millis(8)
-                        && let AppState::Streaming { peer, .. } = &app.state
-                        && let Some(active_controller) = controller.as_ref() {
-                        event_pump.pump_events();
-                        if active_controller.attached() {
-                            let pad = gamepad_snapshot(active_controller, &rear_touch, &stick_zones);
-                            if last_pad != Some(pad) {
-                                peer.send_gamepad(pad);
-                                last_pad = Some(pad);
-                                last_pad_at = Instant::now();
-                            }
-                        }
-                    }
+
                 }
             } else {
                 tokio::time::sleep(remaining).await;

@@ -121,7 +121,7 @@ impl DirectVideoOutput {
             lab_present: lab::LabTiming::default(),
             lab_pipeline: lab::LabTiming::default(),
             frame_ready: tokio::sync::Notify::new(),
-            lab_profile: AtomicU8::new(0),
+            lab_profile: AtomicU8::new(lab::WAKE | lab::DRAIN),
         }
     }
 
@@ -181,7 +181,8 @@ impl DirectVideoOutput {
 
     /// Claim only the exact pending generation; never select a superseded texture.
     pub fn claim_latest(&self) -> Option<(usize, u64, Instant, Option<Instant>)> {
-        let mut state = self.state.lock().ok()?;
+        // Do not stall the render thread behind a hardware picture retrieval.
+        let mut state = self.state.try_lock().ok()?;
         let (index, generation) = state.pending?;
         let published_at = state.pending_published_at.take()?;
         let au_at = state.pending_au_at.take();
@@ -194,7 +195,7 @@ impl DirectVideoOutput {
     }
 
     pub fn has_pending(&self) -> bool {
-        self.state.lock().map(|state| state.pending.is_some()).unwrap_or(false)
+        self.state.try_lock().map(|state| state.pending.is_some()).unwrap_or(false)
     }
 
     pub fn take_replaced(&self) -> u64 {
@@ -313,6 +314,9 @@ pub struct VideoMetrics {
     pub lab_target: lab::LabTiming,
     pub lab_decoder_age: lab::LabTiming,
     pub lab_unmatched: AtomicU64,
+    pub retry_polls: AtomicU64,
+    pub retry_hits: AtomicU64,
+    pub lab_pts_distance: lab::LabTiming,
 }
 
 #[derive(Clone, Copy)]
