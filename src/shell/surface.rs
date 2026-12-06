@@ -103,21 +103,13 @@ impl VitaSurface {
         }
         self.ensure_direct_video_output(streaming)?;
 
-        let Some((frame_id, frame)) = latest_video else {
-            return Ok(());
-        };
-        if *frame_id == self.last_frame_id {
-            return Ok(());
-        }
-        let index = frame.texture_index;
-        if index >= VIDEO_TEXTURE_COUNT {
-            anyhow::bail!("frame producer returned invalid direct texture index {index}");
-        }
+        let _ = latest_video;
         let Some(output) = &self.direct_video_output else { return Ok(()); };
-        let Some(timing) = output.mark_displayed(index, frame.generation) else { return Ok(()); };
-        self.selected_timing = Some(timing);
+        let Some((index, generation, published_at, au_at)) = output.claim_latest() else { return Ok(()); };
+        if index >= VIDEO_TEXTURE_COUNT { anyhow::bail!("invalid texture index {index}"); }
+        self.selected_timing = Some((published_at, au_at));
         self.displayed_video_texture = Some(index);
-        self.last_frame_id = *frame_id;
+        self.last_frame_id = generation;
         Ok(())
     }
 
@@ -259,7 +251,7 @@ impl VitaSurface {
         self.canvas.set_draw_color(sdl2::pixels::Color::BLACK);
         self.canvas.clear();
 
-        if show_video
+        if (show_video || self.selected_timing.is_some())
             && let Some(index) = self.displayed_video_texture
             && let Some(texture) = self
                 .video_textures

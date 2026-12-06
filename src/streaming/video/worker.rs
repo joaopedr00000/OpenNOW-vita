@@ -422,7 +422,8 @@ fn drain_picture(
                 return;
             }
             output_state.latest_published_pts = returned_pts;
-            let matched = output_state.pts_times.iter().position(|(pts, _, _)| *pts == returned_pts)
+            let actual_pts = decoder_instance.lab_picture_pts();
+            let matched = actual_pts.and_then(|actual| output_state.pts_times.iter().position(|(pts, _, _)| *pts == actual))
                 .and_then(|i| output_state.pts_times.remove(i));
             let au_at = matched.map(|(_, au_at, submitted_at)| {
                 metrics.lab_decoder_age.record(submitted_at.elapsed());

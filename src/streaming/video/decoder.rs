@@ -323,6 +323,7 @@ mod vita {
         _library: AvcdecLibrary,
         uses_internal: bool,
         pending_public_au: Option<Vec<u8>>,
+        lab_returned_pts: Option<u64>,
         width: u32,
         height: u32,
         decoder_timeout: i32,
@@ -335,6 +336,7 @@ mod vita {
                 let library =
                     AvcdecLibrary::initialize(config.decode_width, config.decode_height)?;
                 let uses_internal = library.uses_internal();
+                crate::log_stream!("LABDEF decoder_backend={}", if uses_internal { "internal" } else { "public" });
 
                 let mut query = SceAvcdecQueryDecoderInfo {
                     horizontal: config.decode_width,
@@ -407,6 +409,7 @@ mod vita {
                     _library: library,
                     uses_internal,
                     pending_public_au: None,
+                    lab_returned_pts: None,
                     width: config.output_width,
                     height: config.output_height,
                     decoder_timeout: 0,
@@ -460,11 +463,16 @@ mod vita {
             format: VideoPixelFormat,
         ) -> Result<Option<u64>> {
             if self.uses_internal {
-                self.get_picture_internal(direct_target, format)
+                let result = self.get_picture_internal(direct_target, format);
+                self.lab_returned_pts = match &result { Ok(Some(pts)) => Some(*pts), _ => None };
+                result
             } else {
+                self.lab_returned_pts = None;
                 self.get_picture_public(direct_target, format)
             }
         }
+
+        pub fn lab_picture_pts(&self) -> Option<u64> { self.lab_returned_pts }
 
         fn picture_layout(
             &self,
@@ -633,6 +641,8 @@ mod vita {
                     return Ok(None);
                 }
 
+                let actual = ((picture.info.pts.upper as u64) << 32) | picture.info.pts.lower as u64;
+                if actual != 0 && actual <= input_pts && actual % AU_PTS_STEP == 0 { self.lab_returned_pts = Some(actual); }
                 Ok(Some(input_pts))
             }
         }
@@ -656,6 +666,7 @@ impl HwVideoDecoder {
     pub fn submitted_sequence(&self) -> u64 {
         0
     }
+    pub fn lab_picture_pts(&self) -> Option<u64> { None }
 
     pub fn submit_access_unit(&mut self, _access_unit: &[u8]) -> Result<()> {
         anyhow::bail!("hardware H.264 decoder is only available on the PS Vita target")

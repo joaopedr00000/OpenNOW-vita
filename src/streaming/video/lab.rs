@@ -66,3 +66,18 @@ mod tests {
         assert_eq!(t.take(), "1/200000/>125000/200000");
     }
 }
+
+pub const PROFILES: [u8; 10] = [0, 1, 2, 4, 7, 7, 4, 2, 1, 0];
+pub const WINDOWS_PER_PHASE: usize = 6;
+pub const WAKE: u8 = 1;
+pub const DRAIN: u8 = 2;
+pub const INPUT: u8 = 4;
+pub fn profile_name(p: u8) -> &'static str {
+    match p { 0 => "fixed", 1 => "wake", 2 => "drain", 4 => "input", 7 => "combined", _ => "unknown" }
+}
+#[cfg(test)]
+#[test]
+fn balanced_plan() {
+    assert_eq!(PROFILES.len() * WINDOWS_PER_PHASE * 5, 300);
+    for i in 0..5 { assert_eq!(PROFILES[i], PROFILES[9-i]); }
+}

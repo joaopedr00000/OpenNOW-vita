@@ -95,6 +95,7 @@ pub struct DirectVideoOutput {
     pub lab_present: lab::LabTiming,
     pub lab_pipeline: lab::LabTiming,
     pub frame_ready: tokio::sync::Notify,
+    pub lab_profile: AtomicU8,
 }
 
 impl DirectVideoOutput {
@@ -120,6 +121,7 @@ impl DirectVideoOutput {
             lab_present: lab::LabTiming::default(),
             lab_pipeline: lab::LabTiming::default(),
             frame_ready: tokio::sync::Notify::new(),
+            lab_profile: AtomicU8::new(0),
         }
     }
 
@@ -178,11 +180,9 @@ impl DirectVideoOutput {
     }
 
     /// Claim only the exact pending generation; never select a superseded texture.
-    pub fn mark_displayed(&self, index: usize, generation: u64) -> Option<(Instant, Option<Instant>)> {
+    pub fn claim_latest(&self) -> Option<(usize, u64, Instant, Option<Instant>)> {
         let mut state = self.state.lock().ok()?;
-        if state.pending != Some((index, generation)) {
-            return None;
-        }
+        let (index, generation) = state.pending?;
         let published_at = state.pending_published_at.take()?;
         let au_at = state.pending_au_at.take();
         state.displayed = Some(index);
@@ -190,7 +190,7 @@ impl DirectVideoOutput {
         drop(state);
         self.lab_select.record(published_at.elapsed());
         self.frame_displayed.notify_one();
-        Some((published_at, au_at))
+        Some((index, generation, published_at, au_at))
     }
 
     pub fn has_pending(&self) -> bool {
