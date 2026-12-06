@@ -1,8 +1,8 @@
-name: OpenNOW Latency Lab Optimized-Test-0.1
+name: OpenNOW OPT01 LOGFIX 0036
 
 on:
   push:
-    branches: ['test/latency-optimized-01']
+    branches: ['test/latency-optimized-logfix']
 
 permissions:
   contents: read
@@ -23,10 +23,17 @@ jobs:
           RUSTFLAGS: "-C target-feature=-neon"
         run: cargo vita build vpk --release
       - name: Prepare test artifact
-        run: cp target/armv7-sony-vita-newlibeabihf/release/opennow-vita.vpk OpenNOW-Latency-Lab-Optimized-Test-0.1.vpk
+        run: cp target/armv7-sony-vita-newlibeabihf/release/opennow-vita.vpk OpenNOW-OPT01-LOGFIX-0036.vpk
+      - name: Validate VPK identity
+        run: |
+          unzip -t OpenNOW-OPT01-LOGFIX-0036.vpk
+          unzip -p OpenNOW-OPT01-LOGFIX-0036.vpk sce_sys/param.sfo | grep -aF '00.36' >/dev/null
+          unzip -p OpenNOW-OPT01-LOGFIX-0036.vpk opt01-logfix.txt | grep -F 'OPT01-LOGFIX-0036' >/dev/null
+          grep -aF 'OPT01-LOGFIX-0036' target/armv7-sony-vita-newlibeabihf/release/opennow-vita >/dev/null
+          sha256sum OpenNOW-OPT01-LOGFIX-0036.vpk
       - uses: actions/upload-artifact@v4
         with:
-          name: OpenNOW-Latency-Lab-Optimized-Test-0.1
-          path: OpenNOW-Latency-Lab-Optimized-Test-0.1.vpk
+          name: OpenNOW-OPT01-LOGFIX-0036
+          path: OpenNOW-OPT01-LOGFIX-0036.vpk
           retention-days: 7
           if-no-files-found: error

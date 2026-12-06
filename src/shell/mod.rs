@@ -227,7 +227,6 @@ pub async fn run(mut app: App) -> Result<()> {
     let mut stick_zones = crate::input::FrontStickZones::default();
     let mut was_streaming = false;
     let mut frame_stats = FrameStats::default();
-    crate::logger::reset_frame_stats_log();
     crate::logger::write_frame_stats("=== OpenNOW-vita frame stats — new session ===");
 
     loop {

@@ -1,94 +1,95 @@
-
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
-static LOG_FILE: Mutex<Option<File>> = Mutex::new(None);
+pub const BUILD_ID: &str = "OPT01-LOGFIX-0036";
+static LOG_OK: AtomicBool = AtomicBool::new(false);
+
+struct SessionLogs {
+    stream: File,
+    frame: File,
+}
+static LOG_FILES: Mutex<Option<SessionLogs>> = Mutex::new(None);
 
 pub fn logs_dir() -> PathBuf {
     if cfg!(target_os = "vita") {
-        PathBuf::from("ux0:/data/opennow/logs")
+        PathBuf::from("ux0:/data/opennow/logs/opt01-logfix")
     } else {
-        PathBuf::from("opennow/logs")
+        PathBuf::from("opennow/logs/opt01-logfix")
     }
 }
-
 pub fn frame_stats_path() -> PathBuf {
-    if cfg!(target_os = "vita") {
-        PathBuf::from("ux0:data/opennow/frame_stats.log")
-    } else {
-        PathBuf::from("opennow/frame_stats.log")
-    }
+    logs_dir().join("OPT01-LOGFIX-frame.log")
 }
-
-pub fn reset_frame_stats_log() {
-    let path = frame_stats_path();
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let _ = fs::write(&path, "");
+pub fn build_status() -> &'static str {
+    if LOG_OK.load(Ordering::Acquire) { BUILD_ID } else { "OPT01-LOGFIX-0036 / LOG ERROR" }
 }
-
-pub fn write_frame_stats(message: &str) {
-    write_log("FRAME", message);
-    let path = frame_stats_path();
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
-        let _ = writeln!(file, "{message}");
-    }
+fn timestamp() -> std::time::Duration {
+    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default()
 }
-
+fn open_fresh(path: &std::path::Path) -> Result<File> {
+    OpenOptions::new().create(true).write(true).truncate(true).open(path)
+        .with_context(|| format!("cannot create {}", path.display()))
+}
 pub fn init() -> Result<()> {
     let dir = logs_dir();
-    fs::create_dir_all(&dir)?;
-
-    let latest_path = dir.join("opennow_latest.log");
-    let previous_path = dir.join("opennow_previous.log");
-
-    if latest_path.exists() {
-        let _ = fs::rename(&latest_path, &previous_path);
+    fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    // Both files are opened and stamped before any UI or streaming initialization.
+    // The older build's files are untouched.
+    let mut stream = open_fresh(&dir.join("OPT01-LOGFIX-stream.log"))?;
+    let mut frame = open_fresh(&frame_stats_path())?;
+    let session = format!("{}-{}", BUILD_ID, timestamp().as_micros());
+    let header = format!("[BUILD] {BUILD_ID} session={session}\n");
+    stream.write_all(header.as_bytes())?;
+    frame.write_all(header.as_bytes())?;
+    stream.flush()?;
+    frame.flush()?;
+    {
+        let mut guard = LOG_FILES.lock().map_err(|_| anyhow::anyhow!("logger lock poisoned"))?;
+        *guard = Some(SessionLogs { stream, frame });
     }
-
-    let file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(&latest_path)?;
-
-    if let Ok(mut guard) = LOG_FILE.lock() {
-        *guard = Some(file);
-    }
-
+    LOG_OK.store(true, Ordering::Release);
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let msg = format!("[FATAL PANIC] {info}\n");
-        eprintln!("{msg}");
-        write_log("FATAL", &msg);
+        let msg = format!("[FATAL PANIC] {info}");
+        // Never block on the logger if the panic happened while holding its lock.
+        if let Ok(mut guard) = LOG_FILES.try_lock() {
+            if let Some(logs) = guard.as_mut() {
+                let _ = writeln!(logs.stream, "{msg}");
+                let _ = logs.stream.flush();
+            }
+        }
         default_hook(info);
     }));
-
-    write_log("INFO", "OpenNOW-vita logger initialized");
+    write_log("INFO", &format!("logger initialized build={BUILD_ID} session={session}"));
     Ok(())
 }
-
+fn report_failure(error: &std::io::Error) {
+    LOG_OK.store(false, Ordering::Release);
+    eprintln!("[LOG ERROR] {error}");
+}
+pub fn write_frame_stats(message: &str) {
+    write_log("FRAME", message);
+    if let Ok(mut guard) = LOG_FILES.lock() {
+        if let Some(logs) = guard.as_mut() {
+            if let Err(error) = writeln!(logs.frame, "{message}").and_then(|_| logs.frame.flush()) {
+                report_failure(&error);
+            }
+        }
+    }
+}
 pub fn write_log(level: &str, message: &str) {
-    let timestamp = match SystemTime::now().duration_since(SystemTime::UNIX_EPOCH) {
-        Ok(d) => d.as_secs(),
-        Err(_) => 0,
-    };
-
-    let line = format!("[{timestamp}] [{level}] {message}\n");
+    let line = format!("[{}] [{level}] {message}\n", timestamp().as_secs());
     eprint!("{line}");
-
-    if let Ok(mut guard) = LOG_FILE.lock() {
-        if let Some(ref mut file) = *guard {
-            let _ = file.write_all(line.as_bytes());
-            let _ = file.flush();
+    if let Ok(mut guard) = LOG_FILES.lock() {
+        if let Some(logs) = guard.as_mut() {
+            if let Err(error) = logs.stream.write_all(line.as_bytes()).and_then(|_| logs.stream.flush()) {
+                report_failure(&error);
+            }
         }
     }
 }

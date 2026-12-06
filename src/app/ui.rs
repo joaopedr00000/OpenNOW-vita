@@ -1069,6 +1069,7 @@ fn login_screen(ctx: &egui::Context, i18n: &I18n, app: &App) -> Vec<AppCommand> 
             ui.add_space(80.0);
             ui.heading(egui::RichText::new("OpenNOW Vita").size(32.0).strong().color(ACCENT));
             ui.label(i18n.text("login-subtitle").as_ref());
+            ui.label(crate::logger::build_status());
             ui.add_space(24.0);
             login_provider_dropdown(ui, i18n, app, &mut commands);
             ui.add_space(8.0);
@@ -1546,7 +1547,7 @@ fn settings_modal(
                                     ui.label(
                                         egui::RichText::new(format!(
                                             "OpenNOW-Vita {}",
-                                            env!("CARGO_PKG_VERSION")
+                                            crate::logger::build_status()
                                         ))
                                         .size(10.0)
                                         .color(TEXT_DIM),
