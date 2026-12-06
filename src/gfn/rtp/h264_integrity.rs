@@ -1,6 +1,6 @@
 //! Validate the RTP payload structure before reassembling an H.264 access unit.
 //! The caller checks sequence continuity and orders packets first.
-pub(super) fn valid_au<'a>(packets: impl IntoIterator<Item=&'a [u8]>) -> bool {
+pub(crate) fn valid_au<'a>(packets: impl IntoIterator<Item=&'a [u8]>) -> bool {
     let mut fragment: Option<u8> = None;
     let mut seen = false;
     for p in packets {
