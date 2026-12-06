@@ -37,6 +37,7 @@ pub struct VitaSurface {
     video_width: u32,
     video_height: u32,
     last_frame_id: u64,
+    selected_timing: Option<(std::time::Instant, Option<std::time::Instant>)>,
     egui_painter: SdlEguiPainter,
     /// Set once the decode thread reports Bgr565 is producing blank frames (Vita3K's HLE AVCDEC
     /// gap - see `streaming::video::worker::BLANK_FRAME_FALLBACK_STREAK`).
@@ -71,6 +72,7 @@ impl VitaSurface {
             video_width: 0,
             video_height: 0,
             last_frame_id: 0,
+            selected_timing: None,
             egui_painter: SdlEguiPainter::default(),
             force_iyuv: false,
         })
@@ -111,9 +113,9 @@ impl VitaSurface {
         if index >= VIDEO_TEXTURE_COUNT {
             anyhow::bail!("frame producer returned invalid direct texture index {index}");
         }
-        if let Some(output) = &self.direct_video_output {
-            output.mark_displayed(index, frame.generation);
-        }
+        let Some(output) = &self.direct_video_output else { return Ok(()); };
+        let Some(timing) = output.mark_displayed(index, frame.generation) else { return Ok(()); };
+        self.selected_timing = Some(timing);
         self.displayed_video_texture = Some(index);
         self.last_frame_id = *frame_id;
         Ok(())
@@ -237,6 +239,7 @@ impl VitaSurface {
         self.video_width = width;
         self.video_height = height;
         self.last_frame_id = 0;
+        self.selected_timing = None;
         Ok(())
     }
 
@@ -249,6 +252,7 @@ impl VitaSurface {
         self.video_width = 0;
         self.video_height = 0;
         self.last_frame_id = 0;
+        self.selected_timing = None;
     }
 
     pub fn draw_scene(&mut self, show_video: bool) -> Result<()> {
@@ -294,6 +298,11 @@ impl VitaSurface {
         let present_started_at = std::time::Instant::now();
         self.canvas.present();
         let present_secs = present_started_at.elapsed().as_secs_f64();
+        if let Some((published_at, au_at)) = self.selected_timing.take()
+            && let Some(output) = &self.direct_video_output {
+            output.lab_present.record(published_at.elapsed());
+            if let Some(au_at) = au_at { output.lab_pipeline.record(au_at.elapsed()); }
+        }
         Ok(FramePaintStats {
             texture_apply_secs,
             geometry_secs,

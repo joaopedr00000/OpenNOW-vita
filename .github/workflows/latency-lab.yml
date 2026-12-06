@@ -1,8 +1,8 @@
-name: OpenNOW Latency Lab 0.1
+name: OpenNOW Latency Lab 0.2
 
 on:
   push:
-    branches: ['lab/latency-0.1']
+    branches: ['lab/latency-0.2']
 
 permissions:
   contents: read
@@ -23,10 +23,10 @@ jobs:
           RUSTFLAGS: "-C target-feature=-neon"
         run: cargo vita build vpk --release
       - name: Prepare test artifact
-        run: cp target/armv7-sony-vita-newlibeabihf/release/opennow-vita.vpk OpenNOW-Latency-Lab-0.1.vpk
+        run: cp target/armv7-sony-vita-newlibeabihf/release/opennow-vita.vpk OpenNOW-Latency-Lab-0.2.vpk
       - uses: actions/upload-artifact@v4
         with:
-          name: OpenNOW-Latency-Lab-0.1
-          path: OpenNOW-Latency-Lab-0.1.vpk
+          name: OpenNOW-Latency-Lab-0.2
+          path: OpenNOW-Latency-Lab-0.2.vpk
           retention-days: 7
           if-no-files-found: error

@@ -352,7 +352,7 @@ pub async fn run(mut app: App) -> Result<()> {
         app.tick().await?;
         let tick_elapsed = tick_started_at.elapsed();
 
-        let show_video = {
+        {
             let streaming_peer = match &app.state {
                 AppState::Streaming { peer, .. } => Some(peer),
                 _ => None,
@@ -366,8 +366,6 @@ pub async fn run(mut app: App) -> Result<()> {
                     stick_zones.reload_enabled();
                 }
             }
-            let latest_video = streaming_peer.and_then(|peer| peer.video_frame());
-            surface.sync_video_frame(streaming_peer, latest_video.as_ref())?;
             if let (Some(peer), Some(active_controller)) = (streaming_peer, controller.as_ref()) {
                 peer.send_gamepad(gamepad_snapshot(active_controller, &rear_touch, &stick_zones));
                 crate::input::stick_zone_stats::record_clicks(
@@ -382,8 +380,7 @@ pub async fn run(mut app: App) -> Result<()> {
             }
             // Audio no longer passes through here at all: the peer thread hands packets to the
             // decode worker as they arrive, so playback is not paced by the video frame rate.
-            latest_video.is_some()
-        };
+        }
 
         let search_requested = matches!(
             &app.state,
@@ -451,7 +448,15 @@ pub async fn run(mut app: App) -> Result<()> {
             egui_ctx.tessellate(full_output.shapes, full_output.pixels_per_point);
         let tessellate_elapsed = tessellate_started_at.elapsed();
 
-        surface.draw_scene(show_video)?;
+        // Late latch: select immediately before drawing, not before UI work.
+        let streaming_peer = match &app.state {
+            AppState::Streaming { peer, .. } => Some(peer),
+            _ => None,
+        };
+        let latest_video = streaming_peer.and_then(|peer| peer.video_frame());
+        surface.sync_video_frame(streaming_peer, latest_video.as_ref())?;
+        let wake_output = streaming_peer.map(|peer| peer.direct_video_output());
+        surface.draw_scene(latest_video.is_some())?;
         let paint_stats = surface.paint_egui(
             full_output.pixels_per_point,
             &clipped_primitives,
@@ -461,7 +466,21 @@ pub async fn run(mut app: App) -> Result<()> {
         let frame_deadline = loop_started_at + TARGET_FRAME_TIME;
         let remaining = frame_deadline.saturating_duration_since(Instant::now());
         if !remaining.is_zero() {
-            tokio::time::sleep(remaining).await;
+            if let Some(output) = wake_output {
+                // Keep SDL on its existing thread. Bound early wakes to avoid busy-spinning.
+                let earliest = loop_started_at + Duration::from_millis(12);
+                let floor = earliest.saturating_duration_since(Instant::now());
+                if !floor.is_zero() { tokio::time::sleep(floor).await; }
+                while Instant::now() < frame_deadline && !output.has_pending() {
+                    let left = frame_deadline.saturating_duration_since(Instant::now());
+                    tokio::select! {
+                        _ = output.frame_ready.notified() => {},
+                        _ = tokio::time::sleep(left) => break,
+                    }
+                }
+            } else {
+                tokio::time::sleep(remaining).await;
+            }
         } else {
             tokio::task::yield_now().await;
         }

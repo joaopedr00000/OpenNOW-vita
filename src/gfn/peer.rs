@@ -608,7 +608,8 @@ async fn run_peer(
     let mut lab_input_coalesced = 0u64;
     let mut lab_input_send_errors = 0u64;
     let mut lab_last_at = Instant::now();
-    log_stream!("LAB01 baseline; timing=count/mean_us/p95_upper_us/max_us; no optimization enabled");
+    let mut lab_drain_caps = 0u64;
+    log_stream!("LAB02 late-latch + bounded frame wake + bounded UDP drain; timing=count/mean_us/p95_upper_us/max_us");
     fn classify(first_byte: Option<&u8>) -> usize {
         match first_byte {
             Some(0..=3) => 0,
@@ -1016,8 +1017,11 @@ async fn run_peer(
                         m.lab_queue.take(), m.lab_submit.take(), m.lab_picture.take(),
                         m.lab_picture_ready.take(), m.lab_target.take(), video_output.lab_select.take(),
                         lab_input.take(), lab_input_coalesced, lab_input_send_errors);
+                    log_stream!("LAB02 window_ms={window_ms} decoder_age={} publish_to_present={} au_to_present={} replaced={} unmatched_pts={} drain_caps={}",
+                        m.lab_decoder_age.take(), video_output.lab_present.take(), video_output.lab_pipeline.take(), video_output.take_replaced(), m.lab_unmatched.swap(0, Ordering::Relaxed), lab_drain_caps);
                     lab_input_coalesced = 0;
                     lab_input_send_errors = 0;
+                    lab_drain_caps = 0;
                 }
 
                 if frames == 0 {
@@ -1093,7 +1097,9 @@ async fn run_peer(
 
         let reorder_was_active = video_rtp.reorder_deadline_us().is_some();
         let drain_now = Instant::now();
+        let mut drained = 0u32;
         while let Ok((n, peer_addr)) = socket.try_recv_from(&mut buf) {
+            drained += 1;
             match classify(buf.first()) {
                 0 => in_stun += 1,
                 1 => in_dtls += 1,
@@ -1115,6 +1121,11 @@ async fn run_peer(
                 message: ingress.split(),
             })?;
             if reorder_was_active || video_rtp.reorder_deadline_us().is_some() {
+                break;
+            }
+            // Return to command processing regularly under a burst of media packets.
+            if drained >= 16 || drain_now.elapsed() >= Duration::from_millis(1) {
+                lab_drain_caps += 1;
                 break;
             }
         }

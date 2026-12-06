@@ -59,6 +59,8 @@ struct DirectVideoOutputState {
     /// has already been superseded is worth less than the latency a queue would add.
     pending: Option<(usize, u64)>,
     pending_published_at: Option<Instant>,
+    pending_au_at: Option<Instant>,
+    replaced: u64,
     /// Handed out to the decode thread and being written into right now.
     writing: Option<usize>,
     next_generation: u64,
@@ -90,6 +92,9 @@ pub struct DirectVideoOutput {
     pub width: u32,
     pub height: u32,
     pub lab_select: lab::LabTiming,
+    pub lab_present: lab::LabTiming,
+    pub lab_pipeline: lab::LabTiming,
+    pub frame_ready: tokio::sync::Notify,
 }
 
 impl DirectVideoOutput {
@@ -100,6 +105,8 @@ impl DirectVideoOutput {
                 displayed: None,
                 pending: None,
                 pending_published_at: None,
+                pending_au_at: None,
+                replaced: 0,
                 writing: None,
                 next_generation: 0,
             }),
@@ -110,6 +117,9 @@ impl DirectVideoOutput {
             width,
             height,
             lab_select: lab::LabTiming::default(),
+            lab_present: lab::LabTiming::default(),
+            lab_pipeline: lab::LabTiming::default(),
+            frame_ready: tokio::sync::Notify::new(),
         }
     }
 
@@ -150,6 +160,7 @@ impl DirectVideoOutput {
             state.displayed = None;
             state.pending = None;
             state.pending_published_at = None;
+            state.pending_au_at = None;
             state.writing = None;
         }
     }
@@ -160,24 +171,34 @@ impl DirectVideoOutput {
             state.displayed = None;
             state.pending = None;
             state.pending_published_at = None;
+            state.pending_au_at = None;
             state.writing = None;
         }
         self.frame_displayed.notify_all();
     }
 
-    pub fn mark_displayed(&self, index: usize, generation: u64) {
-        if let Ok(mut state) = self.state.lock() {
-            // Showing a new texture frees whichever one it replaces, so this always notifies -
-            // not only when it happens to clear `pending`.
-            state.displayed = Some(index);
-            if state.pending == Some((index, generation)) {
-                if let Some(published_at) = state.pending_published_at.take() {
-                    self.lab_select.record(published_at.elapsed());
-                }
-                state.pending = None;
-            }
+    /// Claim only the exact pending generation; never select a superseded texture.
+    pub fn mark_displayed(&self, index: usize, generation: u64) -> Option<(Instant, Option<Instant>)> {
+        let mut state = self.state.lock().ok()?;
+        if state.pending != Some((index, generation)) {
+            return None;
         }
+        let published_at = state.pending_published_at.take()?;
+        let au_at = state.pending_au_at.take();
+        state.displayed = Some(index);
+        state.pending = None;
+        drop(state);
+        self.lab_select.record(published_at.elapsed());
         self.frame_displayed.notify_one();
+        Some((published_at, au_at))
+    }
+
+    pub fn has_pending(&self) -> bool {
+        self.state.lock().map(|state| state.pending.is_some()).unwrap_or(false)
+    }
+
+    pub fn take_replaced(&self) -> u64 {
+        self.state.lock().map(|mut state| std::mem::take(&mut state.replaced)).unwrap_or(0)
     }
 
     /// Blocks (bounded by `MAX_PENDING_TEXTURE_WAIT`) until a texture is free to write into.
@@ -252,10 +273,14 @@ impl DirectVideoTargetGuard<'_> {
         self.target
     }
 
-    pub fn publish(mut self) -> (usize, u64) {
+    pub fn publish(mut self, au_at: Option<Instant>) -> (usize, u64) {
         self.state.next_generation = self.state.next_generation.wrapping_add(1);
         let generation = self.state.next_generation;
+        if self.state.pending.is_some() {
+            self.state.replaced = self.state.replaced.saturating_add(1);
+        }
         self.state.pending = Some((self.index, generation));
+        self.state.pending_au_at = au_at;
         self.state.pending_published_at = Some(Instant::now());
         self.state.writing = None;
         self.published = true;
@@ -286,6 +311,8 @@ pub struct VideoMetrics {
     pub lab_picture: lab::LabTiming,
     pub lab_picture_ready: lab::LabTiming,
     pub lab_target: lab::LabTiming,
+    pub lab_decoder_age: lab::LabTiming,
+    pub lab_unmatched: AtomicU64,
 }
 
 #[derive(Clone, Copy)]

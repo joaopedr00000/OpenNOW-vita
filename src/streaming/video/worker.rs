@@ -4,12 +4,13 @@
 use super::decoder::HwVideoDecoder;
 use super::{
     DecodedFrame, DecoderConfig, DirectVideoOutput, VideoMetrics, VideoPixelFormat,
-    VideoTextureTarget,
+    VideoTextureTarget, AU_PTS_STEP,
 };
 use anyhow::{Context, Result};
 use crossbeam_channel::{
     Receiver, Sender, TryRecvError, TrySendError, after, bounded, never, select, unbounded,
 };
+use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -48,6 +49,8 @@ struct DecoderOutputState {
     blank_streak: u32,
     blank_check_active: bool,
     picture_pending: bool,
+    // Bounded PTS -> (AU enqueue time, decoder submission start).
+    pts_times: VecDeque<(u64, Instant, Instant)>,
 }
 
 pub struct VideoDecodeWorker {
@@ -281,6 +284,8 @@ fn submit_queued_access_unit(
 
     if decoder.is_none() {
         metrics.decoder_rebuilds.fetch_add(1, Ordering::Relaxed);
+        output_state.pts_times.clear();
+        output_state.latest_published_pts = 0;
         match HwVideoDecoder::new(config) {
             Ok(new_decoder) => *decoder = Some(new_decoder),
             Err(error) => {
@@ -305,6 +310,11 @@ fn submit_queued_access_unit(
 
     match submit_result {
         Ok(Ok(())) => {
+            if let Some(d) = decoder.as_ref() {
+                let pts = d.submitted_sequence().saturating_mul(AU_PTS_STEP);
+                if output_state.pts_times.len() >= 64 { output_state.pts_times.pop_front(); }
+                output_state.pts_times.push_back((pts, access_unit.enqueued_at, submit_started));
+            }
             output_state.picture_pending = true;
         }
         Ok(Err(error)) => {
@@ -412,7 +422,14 @@ fn drain_picture(
                 return;
             }
             output_state.latest_published_pts = returned_pts;
-            let (texture_index, generation) = direct_target.publish();
+            let matched = output_state.pts_times.iter().position(|(pts, _, _)| *pts == returned_pts)
+                .and_then(|i| output_state.pts_times.remove(i));
+            let au_at = matched.map(|(_, au_at, submitted_at)| {
+                metrics.lab_decoder_age.record(submitted_at.elapsed());
+                au_at
+            });
+            if au_at.is_none() { metrics.lab_unmatched.fetch_add(1, Ordering::Relaxed); }
+            let (texture_index, generation) = direct_target.publish(au_at);
             *frame_id += 1;
             if let Ok(mut slot) = latest_frame.lock() {
                 *slot = Some((
@@ -423,6 +440,7 @@ fn drain_picture(
                     },
                 ));
             }
+            direct_output.frame_ready.notify_one();
             output_state.picture_pending = true;
         }
         Ok(Ok(None)) => {
