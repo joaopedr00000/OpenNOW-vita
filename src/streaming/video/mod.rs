@@ -7,6 +7,7 @@ mod decoder;
 #[cfg(target_os = "vita")]
 mod memory;
 mod worker;
+pub mod lab;
 
 #[cfg(target_os = "vita")]
 pub use memory::reserve_decoder_cdram;
@@ -14,7 +15,7 @@ pub use worker::VideoDecodeWorker;
 
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How many reference frames the Vita's hardware decoder is initialized to retain.
 pub const AVCDEC_NUM_REF_FRAMES: u32 = 1;
@@ -57,6 +58,7 @@ struct DirectVideoOutputState {
     /// Decoded and waiting to be shown. Newest-wins rather than a queue: an undisplayed frame that
     /// has already been superseded is worth less than the latency a queue would add.
     pending: Option<(usize, u64)>,
+    pending_published_at: Option<Instant>,
     /// Handed out to the decode thread and being written into right now.
     writing: Option<usize>,
     next_generation: u64,
@@ -87,6 +89,7 @@ pub struct DirectVideoOutput {
     format_fallback_requested: AtomicBool,
     pub width: u32,
     pub height: u32,
+    pub lab_select: lab::LabTiming,
 }
 
 impl DirectVideoOutput {
@@ -96,6 +99,7 @@ impl DirectVideoOutput {
                 targets: None,
                 displayed: None,
                 pending: None,
+                pending_published_at: None,
                 writing: None,
                 next_generation: 0,
             }),
@@ -105,6 +109,7 @@ impl DirectVideoOutput {
             format_fallback_requested: AtomicBool::new(false),
             width,
             height,
+            lab_select: lab::LabTiming::default(),
         }
     }
 
@@ -144,6 +149,7 @@ impl DirectVideoOutput {
             state.targets = Some(targets);
             state.displayed = None;
             state.pending = None;
+            state.pending_published_at = None;
             state.writing = None;
         }
     }
@@ -153,6 +159,7 @@ impl DirectVideoOutput {
             state.targets = None;
             state.displayed = None;
             state.pending = None;
+            state.pending_published_at = None;
             state.writing = None;
         }
         self.frame_displayed.notify_all();
@@ -164,6 +171,9 @@ impl DirectVideoOutput {
             // not only when it happens to clear `pending`.
             state.displayed = Some(index);
             if state.pending == Some((index, generation)) {
+                if let Some(published_at) = state.pending_published_at.take() {
+                    self.lab_select.record(published_at.elapsed());
+                }
                 state.pending = None;
             }
         }
@@ -246,6 +256,7 @@ impl DirectVideoTargetGuard<'_> {
         self.state.next_generation = self.state.next_generation.wrapping_add(1);
         let generation = self.state.next_generation;
         self.state.pending = Some((self.index, generation));
+        self.state.pending_published_at = Some(Instant::now());
         self.state.writing = None;
         self.published = true;
         (self.index, generation)
@@ -270,6 +281,11 @@ pub struct VideoMetrics {
     ///
     pub target_wait_us: AtomicU64,
     pub target_wait_calls: AtomicU64,
+    pub lab_queue: lab::LabTiming,
+    pub lab_submit: lab::LabTiming,
+    pub lab_picture: lab::LabTiming,
+    pub lab_picture_ready: lab::LabTiming,
+    pub lab_target: lab::LabTiming,
 }
 
 #[derive(Clone, Copy)]

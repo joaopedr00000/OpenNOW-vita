@@ -13,7 +13,7 @@ use crossbeam_channel::{
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const AU_QUEUE_CAP: usize = 6;
 const AU_QUEUE_FLOOR: usize = 1;
@@ -33,6 +33,7 @@ fn output_looks_blank(target: VideoTextureTarget) -> bool {
 
 struct QueuedAccessUnit {
     data: Vec<u8>,
+    enqueued_at: Instant,
     generation: u64,
 }
 
@@ -142,6 +143,7 @@ impl VideoDecodeWorker {
 
         let access_unit = QueuedAccessUnit {
             data,
+            enqueued_at: Instant::now(),
             generation: self.generation.load(Ordering::Acquire),
         };
 
@@ -288,13 +290,18 @@ fn submit_queued_access_unit(
         }
     }
 
+    metrics.lab_queue.record(access_unit.enqueued_at.elapsed());
+    let submit_started = Instant::now();
     let submit_result = catch_unwind(AssertUnwindSafe(|| {
         decoder
             .as_mut()
             .expect("decoder recreated above")
             .submit_access_unit(&access_unit.data)
     }));
+    let submit_elapsed = submit_started.elapsed();
+    metrics.decode_us.fetch_add(submit_elapsed.as_micros() as u64, Ordering::Relaxed);
     metrics.decode_calls.fetch_add(1, Ordering::Relaxed);
+    metrics.lab_submit.record(submit_elapsed);
 
     match submit_result {
         Ok(Ok(())) => {
@@ -351,19 +358,28 @@ fn drain_picture(
         return;
     };
 
-    let Some(direct_target) = direct_output.try_lock_decode_target() else {
+    let target_started = Instant::now();
+    let target = direct_output.try_lock_decode_target();
+    let target_elapsed = target_started.elapsed();
+    metrics.lab_target.record(target_elapsed);
+    let Some(direct_target) = target else {
         metrics.target_stalls.fetch_add(1, Ordering::Relaxed);
         output_state.picture_pending = true;
         return;
     };
+    metrics.target_wait_us.fetch_add(target_elapsed.as_micros() as u64, Ordering::Relaxed);
     metrics.target_wait_calls.fetch_add(1, Ordering::Relaxed);
 
+    let picture_started = Instant::now();
     let picture_result = catch_unwind(AssertUnwindSafe(|| {
         decoder_instance.get_picture(direct_target.target(), pixel_format)
     }));
 
+    let picture_elapsed = picture_started.elapsed();
+    metrics.lab_picture.record(picture_elapsed);
     match picture_result {
         Ok(Ok(Some(returned_pts))) => {
+            metrics.lab_picture_ready.record(picture_elapsed);
             if output_state.blank_check_active
                 && matches!(
                     pixel_format,

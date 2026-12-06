@@ -90,7 +90,7 @@ pub enum PeerEvent {
 
 enum PeerCommand {
     RemoteIce(IceCandidate),
-    Gamepad(GamepadInput),
+    Gamepad(GamepadInput, Instant),
     Mouse(MouseEvent),
     Key { key: KeyStroke, pressed: bool },
     SetMaxBitrate(u32),
@@ -211,7 +211,7 @@ impl PeerEngine {
     /// Ships one controller snapshot to the game (timestamped inside the peer thread on the
     /// session clock).
     pub fn send_gamepad(&self, input: GamepadInput) {
-        let _ = self.command_tx.send(PeerCommand::Gamepad(input));
+        let _ = self.command_tx.send(PeerCommand::Gamepad(input, Instant::now()));
     }
 
     /// Ships one pointer event to the host desktop. Unlike gamepad snapshots these are discrete
@@ -604,6 +604,11 @@ async fn run_peer(
     let mut stats_last_at = Instant::now();
     let decoder_metrics = decode_worker.metrics();
     let mut metrics_last = MetricsSnapshot::default();
+    let lab_input = crate::streaming::video::lab::LabTiming::default();
+    let mut lab_input_coalesced = 0u64;
+    let mut lab_input_send_errors = 0u64;
+    let mut lab_last_at = Instant::now();
+    log_stream!("LAB01 baseline; timing=count/mean_us/p95_upper_us/max_us; no optimization enabled");
     fn classify(first_byte: Option<&u8>) -> usize {
         match first_byte {
             Some(0..=3) => 0,
@@ -910,14 +915,14 @@ async fn run_peer(
                     m.target_wait_calls.load(Ordering::Relaxed),
                 );
                 let avg_wait_ms = if wait_calls > metrics_last.target_wait_calls {
-                    (wait_us - metrics_last.target_wait_us) as f32
+                    wait_us.saturating_sub(metrics_last.target_wait_us) as f32
                         / (wait_calls - metrics_last.target_wait_calls) as f32
                         / 1000.0
                 } else {
                     0.0
                 };
                 let avg_decode_ms = if calls > metrics_last.decode_calls {
-                    (dec_us - metrics_last.decode_us) as f32
+                    dec_us.saturating_sub(metrics_last.decode_us) as f32
                         / (calls - metrics_last.decode_calls) as f32
                         / 1000.0
                 } else {
@@ -1004,6 +1009,16 @@ async fn run_peer(
                 );
                 log_stream!("{line}");
                 let _ = event_tx.send(PeerEvent::Status(line));
+                if lab_last_at.elapsed() >= Duration::from_secs(5) {
+                    let window_ms = lab_last_at.elapsed().as_millis();
+                    lab_last_at = Instant::now();
+                    log_stream!("LAB01 window_ms={window_ms} au_queue={} submit={} get_picture={} picture_ready={} target_acquire={} publish_to_select={} input_enqueue_to_channel={} input_coalesced={} input_send_errors={}",
+                        m.lab_queue.take(), m.lab_submit.take(), m.lab_picture.take(),
+                        m.lab_picture_ready.take(), m.lab_target.take(), video_output.lab_select.take(),
+                        lab_input.take(), lab_input_coalesced, lab_input_send_errors);
+                    lab_input_coalesced = 0;
+                    lab_input_send_errors = 0;
+                }
 
                 if frames == 0 {
                     let idle = format!(
@@ -1150,7 +1165,11 @@ async fn run_peer(
                         )));
                     }
                 }
-                PeerCommand::Gamepad(input) => latest_gamepad = Some(input),
+                PeerCommand::Gamepad(input, queued_at) => {
+                    if latest_gamepad.replace((input, queued_at)).is_some() {
+                        lab_input_coalesced += 1;
+                    }
+                }
                 PeerCommand::Mouse(event) => mouse_events.push(event),
                 PeerCommand::Key { key, pressed } => key_events.push((key, pressed)),
                 PeerCommand::SetMaxBitrate(kbps) => {
@@ -1187,14 +1206,18 @@ async fn run_peer(
                 }
             }
         }
-        if let Some(mut input) = latest_gamepad
+        if let Some((mut input, queued_at)) = latest_gamepad
             && input_ready
             && let Some(id) = input_channel_id
         {
             input.timestamp_us = session_clock.elapsed().as_micros() as u64;
             let packet = input_encoder.encode_gamepad_state(GAMEPAD_BITMAP_PRIMARY, input);
             if let Some(mut channel) = pc.data_channel(id) {
-                let _ = channel.send(BytesMut::from(&packet[..]));
+                if channel.send(BytesMut::from(&packet[..])).is_ok() {
+                    lab_input.record(queued_at.elapsed());
+                } else {
+                    lab_input_send_errors += 1;
+                }
             }
         }
         // Mouse goes over the reliable channel, matching GFN's own clients: only gamepad state
