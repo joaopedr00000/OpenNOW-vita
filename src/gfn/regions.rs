@@ -148,19 +148,21 @@ pub async fn measure_latency(url: &str) -> Option<u32> {
 
     let _ = connect_once(&host, port).await;
 
-    let mut total_ms = 0u32;
-    let mut answered = 0u32;
+    let mut samples=Vec::with_capacity(LATENCY_SAMPLES as usize);
     for sample in 0..LATENCY_SAMPLES {
         if sample > 0 {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         if let Some(ms) = connect_once(&host, port).await {
-            total_ms += ms;
-            answered += 1;
+            samples.push(ms);
         }
     }
 
-    (answered > 0).then(|| (total_ms + answered / 2) / answered)
+    if crate::gv15_lab::profile().network(){
+        let answer=crate::gv15_lab::median_probe(&mut samples);
+        crate::log_info!("GV15 zone TCP samples={samples:?} median={answer:?} url={url}");
+        answer
+    }else{let count=samples.len()as u32;(count>0).then(||(samples.iter().sum::<u32>()+count/2)/count)}
 }
 
 pub async fn measure_all(regions: Vec<StreamRegion>) -> Vec<StreamRegion> {

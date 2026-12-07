@@ -117,6 +117,7 @@ pub struct VideoRtp {
     /// Upper bound on the wait, learned: raised when waiting rescued a packet, cut when frames
     /// expired anyway, so the added latency is only paid on links where waiting actually helps.
     grace_cap_us: u64,
+    max_grace_us:u64,
     reorder_hold_expected_sequence: Option<u16>,
     parked_au: Option<AssembledVideoFrame>,
     assemble_order: Vec<usize>,
@@ -253,6 +254,7 @@ impl PendingVideoFrame {
 
 impl VideoRtp {
     pub fn set_strict_recovery(&mut self, enabled: bool) { self.strict_recovery = enabled; }
+    pub fn set_max_reorder_grace(&mut self,us:u64){self.max_grace_us=us.clamp(MIN_REORDER_GRACE_US,MAX_REORDER_GRACE_US);self.grace_cap_us=self.grace_cap_us.min(self.max_grace_us);}
     pub fn integrity_stats(&self) -> (u64,u64) { (self.invalid_payloads,self.strict_resyncs) }
     pub fn new(decode_width: u32, decode_height: u32) -> Self {
         Self {
@@ -277,6 +279,7 @@ impl VideoRtp {
             stream_too_large: false,
             waiting_for_keyframe: false,
             grace_cap_us: GRACE_CAP_START_US,
+            max_grace_us:MAX_REORDER_GRACE_US,
             jitter_estimator: JitterEstimator::default(),
         }
     }
@@ -460,7 +463,7 @@ impl VideoRtp {
     /// 4 ms floor within a handful of drops and costs almost no latency.
     fn learn_from_hold(&mut self, rescued: bool) {
         self.grace_cap_us = if rescued {
-            (self.grace_cap_us + 3_000).min(MAX_REORDER_GRACE_US)
+            (self.grace_cap_us + 3_000).min(self.max_grace_us)
         } else {
             (self.grace_cap_us * 3 / 4).max(MIN_REORDER_GRACE_US)
         };

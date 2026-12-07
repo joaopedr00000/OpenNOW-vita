@@ -479,7 +479,8 @@ async fn run_peer(
             None
         }
     };
-    let partial_experiment=std::path::Path::new("ux0:/data/opennow/gv13-partial-input").exists();
+    let profile=crate::gv15_lab::profile();
+    let partial_experiment=profile==crate::gv15_lab::Profile::Partial || std::path::Path::new("ux0:/data/opennow/gv13-partial-input").exists();
     let partial_lifetime=if partial_experiment{ri_caps.partial_reliable_threshold_ms.min(50)}else{ri_caps.partial_reliable_threshold_ms};
     let partial_input_channel_id = match pc.create_data_channel(
         "input_channel_partially_reliable",
@@ -571,6 +572,10 @@ async fn run_peer(
         saved_answer_sdp.contains("nack"),
         saved_answer_sdp.contains("goog-remb")
     );
+    let remb_negotiated=sanitized_offer.contains("goog-remb") && saved_answer_sdp.contains("goog-remb");
+    let mut congestion=crate::gv15_lab::Congestion::new(stream_settings.max_bitrate_mbps);
+    let mut congestion_ticks=0u32;
+    log_stream!("GV15 profile={profile:?} initial_ceiling={} remb_negotiated={remb_negotiated}",stream_settings.max_bitrate_mbps);
     let _ = event_tx.send(PeerEvent::LocalAnswer {
         answer_sdp: saved_answer_sdp.clone(),
         nvst_sdp,
@@ -584,7 +589,9 @@ async fn run_peer(
 
     let mut video_rtp = crate::gfn::rtp::VideoRtp::new(setup.stream_width, setup.stream_height);
     let strict = std::path::Path::new("ux0:/data/opennow/strict-recovery").exists() && !std::path::Path::new("ux0:/data/opennow/relaxed-recovery").exists();
+    let strict=strict || profile==crate::gv15_lab::Profile::Integrity;
     video_rtp.set_strict_recovery(strict);
+    if profile.network(){video_rtp.set_max_reorder_grace(16_000);}
     log_stream!("GV04 strict_recovery={strict}");
     let mut buf = vec![0u8; 2000];
     let mut first_rtp_seen = false;
@@ -1034,6 +1041,17 @@ async fn run_peer(
                     .map(|ms| format!("{ms:.0}"))
                     .unwrap_or_else(|| "-".to_owned());
 
+                if profile.network() && frames>0 {
+                    congestion_ticks=congestion_ticks.saturating_add(1);
+                    if congestion_ticks>=10 && let Some(mbps)=congestion.observe(rtt_ms.map(|ms|ms as u32),jitter_ms,drop_rate,loss_pct){
+                        let mut sent=false;
+                        if remb_negotiated && let (Some(receiver_id),Some(ssrc))=(video_receiver_id,video_ssrc) && let Some(mut receiver)=pc.rtp_receiver(receiver_id){
+                            let remb=ReceiverEstimatedMaximumBitrate{sender_ssrc:0,bitrate:mbps as f32*1_000_000.0,ssrcs:vec![ssrc]};
+                            sent=receiver.write_rtcp(vec![Box::new(remb)]).is_ok();
+                        }
+                        log_stream!("GV15 congestion recommended_mbps={mbps} remb_sent={sent} rtt={rtt_label} jitter={jitter_ms:.1} drop_rate={drop_rate:.1} loss={loss_pct:.1}; no SDP renegotiation");
+                    }
+                }
                 if qfull >= QUEUE_FULL_RECOVERY_THRESHOLD {
                     send_pli_if_needed(
                         &mut pc,
@@ -1083,6 +1101,7 @@ async fn run_peer(
                     log_stream!("GV10 internal_drain_calls={} hits={} empty={} faults={} target_busy={}",m.gv10_drain_calls.load(Ordering::Relaxed),m.gv10_drain_hits.load(Ordering::Relaxed),m.gv10_drain_empty.load(Ordering::Relaxed),m.gv10_drain_faults.load(Ordering::Relaxed),m.gv10_drain_target_busy.load(Ordering::Relaxed));
                     log_stream!("GV11 input_to_next_dtls_proxy={} duplicate_skips={input_duplicates} priority_breaks={input_priority_breaks} proxy_expired={input_udp_expired} udp_send_errors={udp_send_errors} protocol={} partial_ready={} partial_mask={:#x} partial_lifetime_ms={}",lab_input_next_dtls.take(),input_encoder.protocol_version(),partial_input_ready,ri_caps.partial_reliable_gamepad_mask,partial_lifetime);
                     log_stream!("GV12 gamepad_partial_sent={partial_sent} reliable_sent={reliable_sent} partial_errors={partial_errors} route={:?} force_reliable={force_reliable}",last_route_partial);
+                    log_stream!("GV15 profile={profile:?} recommended_mbps={} remb_negotiated={remb_negotiated} grace_cap_ms={grace_cap_ms:.1}",congestion.requested);
                     log_stream!("GV13 recovery_requests={} stale_pictures={} stale_queue={} purged_aus={} blocked_aus={} partial_experiment={partial_experiment}",m.gv13_recovery_requests.load(Ordering::Relaxed),m.gv13_stale_pictures.load(Ordering::Relaxed),m.gv13_stale_queue.load(Ordering::Relaxed),m.gv13_queue_purged.load(Ordering::Relaxed),m.gv13_blocked_aus.load(Ordering::Relaxed));
                     input_duplicates=0;input_priority_breaks=0;input_udp_expired=0;udp_send_errors=0;
                     log_stream!("GV03 presented_total={presented} repeated_total={repeated} interval={} video_payload_kbps={video_kbps:.0}",video_output.lab_present_interval.take());

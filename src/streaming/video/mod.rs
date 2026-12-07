@@ -53,7 +53,8 @@ pub struct VideoTextureTarget {
 }
 
 struct DirectVideoOutputState {
-    targets: Option<[VideoTextureTarget; VIDEO_TEXTURE_COUNT]>,
+    targets: Option<Vec<VideoTextureTarget>>,
+    retired_texture:Option<usize>,
     displayed: Option<usize>,
     previous_displayed: Option<usize>,
     /// Decoded and waiting to be shown. Newest-wins rather than a queue: an undisplayed frame that
@@ -71,9 +72,10 @@ struct DirectVideoOutputState {
 impl DirectVideoOutputState {
     /// The first texture nobody is displaying, holding for display, or writing into.
     fn free_slot(&self) -> Option<usize> {
-        (0..VIDEO_TEXTURE_COUNT).find(|index| {
+        (0..self.targets.as_ref().map_or(0,|targets|targets.len())).find(|index| {
             self.displayed != Some(*index)
                 && self.previous_displayed != Some(*index)
+                && self.retired_texture != Some(*index)
                 && self.pending.map(|(slot, _)| slot) != Some(*index)
                 && self.writing != Some(*index)
         })
@@ -110,6 +112,7 @@ impl DirectVideoOutput {
         Self {
             state: Mutex::new(DirectVideoOutputState {
                 targets: None,
+                retired_texture:None,
                 displayed: None,
                 previous_displayed: None,
                 pending: None,
@@ -169,7 +172,7 @@ impl DirectVideoOutput {
         }
     }
 
-    pub fn set_targets(&self, targets: [VideoTextureTarget; VIDEO_TEXTURE_COUNT]) {
+    pub fn set_targets(&self, targets: Vec<VideoTextureTarget>) {
         if let Ok(mut state) = self.state.lock() {
             state.retiring = true;
             let mut state = self.frame_displayed.wait_while(state, |s| s.writing.is_some()).unwrap_or_else(|e|e.into_inner());
@@ -177,6 +180,7 @@ impl DirectVideoOutput {
             state.retiring = false;
             state.displayed = None;
             state.previous_displayed = None;
+            state.retired_texture=None;
             state.pending = None;
             state.pending_published_at = None;
             state.pending_au_at = None;
@@ -192,6 +196,7 @@ impl DirectVideoOutput {
             state.retiring = false;
             state.displayed = None;
             state.previous_displayed = None;
+            state.retired_texture=None;
             state.pending = None;
             state.pending_published_at = None;
             state.pending_au_at = None;
@@ -221,7 +226,10 @@ impl DirectVideoOutput {
     /// Keep the previous texture reserved until SDL present returns. This is
     /// a CPU-side lifetime guard, not proof of GPU scanout completion.
     pub fn finish_present(&self){
-        if let Ok(mut s)=self.state.lock(){s.previous_displayed=None;}
+        if let Ok(mut s)=self.state.lock(){
+            let previous=s.previous_displayed.take();
+            s.retired_texture=if crate::gv15_lab::profile().texture(){previous}else{None};
+        }
         self.frame_displayed.notify_all();
     }
 
@@ -246,12 +254,12 @@ impl DirectVideoOutput {
     pub fn try_lock_decode_target(&self) -> Option<DirectVideoTargetGuard<'_>> {
         let mut state = self.state.try_lock().ok()?;
         if state.retiring || state.writing.is_some() { return None; }
-        let targets = state.targets?;
         let index = state.free_slot()?;
+        let target=*state.targets.as_ref()?.get(index)?;
         let format = self.pixel_format()?;
         state.writing = Some(index);
         drop(state);
-        Some(DirectVideoTargetGuard { output:self, target:targets[index], index, format, active:true })
+        Some(DirectVideoTargetGuard { output:self, target, index, format, active:true })
     }
 }
 pub struct DirectVideoTargetGuard<'a> {

@@ -31,7 +31,7 @@ pub const HEIGHT: u32 = 544;
 /// egui, which is what keeps the Vita inside its VRAM budget.
 pub struct VitaSurface {
     canvas: Canvas<Window>,
-    video_textures: Option<[Texture; VIDEO_TEXTURE_COUNT]>,
+    video_textures: Option<Vec<Texture>>,
     displayed_video_texture: Option<usize>,
     direct_video_output: Option<Arc<DirectVideoOutput>>,
     video_width: u32,
@@ -114,7 +114,7 @@ impl VitaSurface {
         if self.selected_timing.is_some() { return Ok(()); }
         let Some(output) = &self.direct_video_output else { return Ok(()); };
         let Some((index, generation, published_at, au_at)) = output.claim_latest() else { return Ok(()); };
-        if index >= VIDEO_TEXTURE_COUNT { anyhow::bail!("invalid texture index {index}"); }
+        if self.video_textures.as_ref().is_none_or(|textures|index>=textures.len()) { anyhow::bail!("invalid texture index {index}"); }
         self.selected_timing = Some((published_at, au_at));
         self.displayed_video_texture = Some(index);
         self.last_frame_id = generation;
@@ -141,17 +141,19 @@ impl VitaSurface {
         let (width, height) = (output.width, output.height);
         let force_iyuv = self.force_iyuv;
         let mut format = VideoPixelFormat::Bgr565;
-        let create_targets = |pixel_format: PixelFormatEnum| -> Result<[Texture; VIDEO_TEXTURE_COUNT]> {
+        let profile=crate::gv15_lab::profile();
+        let texture_count=if profile.texture(){VIDEO_TEXTURE_COUNT+1}else{VIDEO_TEXTURE_COUNT};
+        let create_targets = |pixel_format: PixelFormatEnum| -> Result<Vec<Texture>> {
             let create_one = || {
                 self.canvas
                     .create_texture_streaming(pixel_format, width, height)
                     .map_err(anyhow::Error::msg)
                     .with_context(|| format!("failed to create {pixel_format:?} video texture"))
             };
-            Ok([create_one()?, create_one()?, create_one()?])
+            (0..texture_count).map(|_|create_one()).collect()
         };
         // B437 stable RGB565 baseline. Keep direct NV12 available as an A/B test.
-        let prefer_nv12=std::path::Path::new("ux0:/data/opennow/gv12-nv12").exists();
+        let prefer_nv12=profile==crate::gv15_lab::Profile::Nv12 || std::path::Path::new("ux0:/data/opennow/gv12-nv12").exists();
         let force_rgb565 = !force_iyuv && (!prefer_nv12 || std::path::Path::new("ux0:/data/opennow/rgb565-video").exists());
         crate::log_stream!("GV12 image_profile={} force_iyuv={force_iyuv}",if force_rgb565{"stable_bgr565"}else{"legacy_format_selection"});
         let want_32_bit = !force_rgb565 && crate::gfn::stream_prefs::color_depth()
@@ -206,12 +208,12 @@ impl VitaSurface {
             }
         };
         let record_targets =
-            |textures: &mut [Texture; VIDEO_TEXTURE_COUNT]| -> Result<[VideoTextureTarget; VIDEO_TEXTURE_COUNT]> {
-                let mut targets = [VideoTextureTarget {
+            |textures: &mut [Texture]| -> Result<Vec<VideoTextureTarget>> {
+                let mut targets = vec![VideoTextureTarget {
                     ptr: 0,
                     pitch: 0,
                     capacity: 0,
-                }; VIDEO_TEXTURE_COUNT];
+                }; textures.len()];
                 for (index, texture) in textures.iter_mut().enumerate() {
                     texture
                         .with_lock(None, |pixels, pitch| {
@@ -241,6 +243,7 @@ impl VitaSurface {
             targets = record_targets(&mut textures)?;
         }
         crate::log_stream!("GV03 texture_format={format:?} dimensions={width}x{height} pitch={} capacity={}",targets[0].pitch,targets[0].capacity);
+        crate::log_stream!("GV15 texture_count={texture_count} extra_present_guard={} actual_format={format:?}",profile.texture());
         output.set_pixel_format(format);
         output.set_targets(targets);
         self.video_textures = Some(textures);
@@ -311,6 +314,8 @@ impl VitaSurface {
             output.lab_present.record(published_at.elapsed());
             if let Some(au_at) = au_at { output.lab_pipeline.record(au_at.elapsed()); }
         } else if self.displayed_video_texture.is_some() && let Some(output) = &self.direct_video_output {
+            // A repeated present also completes the extra retirement interval.
+            if crate::gv15_lab::profile().texture(){output.finish_present();}
             output.presented_repeat.fetch_add(1, Ordering::Relaxed);
         }
         Ok(FramePaintStats {

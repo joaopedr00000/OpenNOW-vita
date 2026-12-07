@@ -1485,6 +1485,7 @@ impl App {
                 let launching_session = self.launching_session.clone();
                 let handle: JoinHandle<Result<SessionInfo>> = tokio::spawn(async move {
                     let settings = cloudmatch::StreamSettings::for_vita();
+                    crate::log_info!("GV15 launch profile={:?} zone={} ceiling_mbps={}",crate::gv15_lab::profile(),if zone_base_url.is_empty(){"provider-auto"}else{&zone_base_url},settings.max_bitrate_mbps);
                     let language_code = crate::gfn::stream_prefs::game_language().code();
                     let session = cloudmatch::create_session(
                         &http_client,

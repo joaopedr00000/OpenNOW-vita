@@ -737,7 +737,9 @@ fn spawn_decode_worker(device: AudioDevice) -> Result<(SyncSender<AudioPacket>, 
             );
             let mut jitter = JitterBuffer::new(TARGET_BUFFER_MS);
             let mut started = false;
+            let lab_audio=crate::gv15_lab::profile().audio();
             let mut target_ms = 60u32;
+            let mut last_dry_raise=Instant::now();
             let mut low_water = u32::MAX;
             let mut last_adjustment = Instant::now();
             let mut last_packet = Instant::now();
@@ -755,6 +757,7 @@ fn spawn_decode_worker(device: AudioDevice) -> Result<(SyncSender<AudioPacket>, 
                             jitter = JitterBuffer::new(TARGET_BUFFER_MS);
                             if let Ok(new_decoder) = NativeOpusDecoder::new() { decoder = new_decoder; }
                             gain.reset(); empty_since = None; low_water = u32::MAX;
+                            if lab_audio{target_ms=60;last_adjustment=Instant::now();last_dry_raise=Instant::now();}
                         }
                         last_packet = Instant::now(); jitter.push(packet);
                     },
@@ -777,13 +780,16 @@ fn spawn_decode_worker(device: AudioDevice) -> Result<(SyncSender<AudioPacket>, 
                         // Counted once per dry spell, so the number reads as "times the audio ran
                         // out" rather than "polls spent waiting".
                         STATS.underruns.fetch_add(1, Ordering::Relaxed);
+                        if lab_audio && last_packet.elapsed()<EPOCH_RESET_GAP && last_dry_raise.elapsed()>=Duration::from_secs(2){
+                            target_ms=(target_ms+5).min(110);last_dry_raise=Instant::now();last_adjustment=Instant::now();low_water=u32::MAX;
+                        }
                     }
                     let since = *empty_since.get_or_insert_with(Instant::now);
                     if started && since.elapsed() >= STREAM_IDLE_PAUSE {
                         device.set_paused(true);
                         started = false;
                         if last_packet.elapsed() < EPOCH_RESET_GAP {
-                            target_ms = (target_ms + 10).min(110);
+                            if !lab_audio || last_dry_raise.elapsed()>=Duration::from_secs(2){target_ms = (target_ms + 10).min(110);last_dry_raise=Instant::now();}
                             last_adjustment = Instant::now();
                             low_water = u32::MAX;
                         }
@@ -791,7 +797,7 @@ fn spawn_decode_worker(device: AudioDevice) -> Result<(SyncSender<AudioPacket>, 
                 } else {
                     empty_since = None;
                 }
-                if last_adjustment.elapsed() >= Duration::from_secs(30) {
+                if last_adjustment.elapsed() >= Duration::from_secs(if lab_audio{20}else{30}) {
                     if started && low_water >= 20 { target_ms = target_ms.saturating_sub(5).max(50); }
                     low_water = u32::MAX;
                     last_adjustment = Instant::now();
@@ -858,12 +864,12 @@ fn spawn_decode_worker(device: AudioDevice) -> Result<(SyncSender<AudioPacket>, 
 
                     let queued = device.queued_bytes();
                     let frame_bytes = std::mem::size_of_val(frame) as u32;
-                    if queued >= AUDIO_BYTES_PER_SECOND * (target_ms + 100) / 1000 {
+                    if queued >= AUDIO_BYTES_PER_SECOND * (target_ms + if lab_audio{80}else{100}) / 1000 {
                         // Genuinely drifting: nothing short of a reset brings latency back.
                         device.set_paused(true);
                         device.clear();
                         started = false;
-                    } else if queued.saturating_add(frame_bytes) > AUDIO_BYTES_PER_SECOND * (target_ms + 60) / 1000 {
+                    } else if queued.saturating_add(frame_bytes) > AUDIO_BYTES_PER_SECOND * (target_ms + if lab_audio{40}else{60}) / 1000 {
                         // A burst. Dropping this frame keeps playback continuous, where clearing
                         // would throw away good buffered audio and force a re-buffer.
                         STATS.queue_drops.fetch_add(1, Ordering::Relaxed);

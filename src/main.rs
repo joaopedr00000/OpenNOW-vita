@@ -8,6 +8,7 @@ mod gfn;
 mod input;
 mod jobs;
 mod logger;
+mod gv15_lab;
 mod safe_memory;
 mod shell;
 mod streaming;
@@ -32,6 +33,7 @@ fn main() -> anyhow::Result<()> {
         eprintln!("Failed to initialize logger: {e}");
     }
     log_info!("OpenNOW-vita starting up ({})", logger::BUILD_ID);
+    log_info!("GV15 profile={:?}",crate::gv15_lab::profile());
 
     let _performance = power::PerformanceMode::engage();
     thread_affinity::pin_current_thread(thread_affinity::VitaCore::Render, "shell");
