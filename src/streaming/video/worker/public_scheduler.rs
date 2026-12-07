@@ -11,6 +11,8 @@ pub(super) struct Scheduler {
     fast_pull:timing::FastPull,
     internal_drain:timing::InternalDrain,
     last_output_seq:u64,
+    bad_output_run:u8,
+    blocked_generation:Option<u64>,
 }
 impl Scheduler {
     pub(super) fn reset(&mut self) {let disabled=self.pull_disabled;*self=Self::default();self.pull_disabled=disabled;}
@@ -20,11 +22,30 @@ impl Scheduler {
         m.decoder_backend.store(0,Ordering::Release);
         *decoder=None;self.reset();
     }
+    fn request_resync(&mut self,decoder:&mut Option<HwVideoDecoder>,output:&DirectVideoOutput,m:&VideoMetrics,generation:&AtomicU64,current:u64,reason:&str){
+        if generation.load(Ordering::Acquire)!=current{return;}
+        output.discard_pending();
+        m.decoder_backend.store(0,Ordering::Release);
+        *decoder=None;
+        self.reset();self.blocked_generation=Some(current);
+        m.gv13_recovery_requests.fetch_add(1,Ordering::Release);
+        crate::log_stream!("GV13 freshness recovery generation={current} reason={reason}");
+    }
+    fn needs_resync(&self)->bool{
+        let oldest=self.pending.front().map_or(0,|x|x.1.elapsed().as_micros() as u64);
+        timing::gv13_recovery_needed(self.bad_output_run,self.seq.saturating_sub(self.last_output_seq),oldest)
+    }
     #[allow(clippy::too_many_arguments)]
     pub(super) fn process(&mut self,decoder:&mut Option<HwVideoDecoder>,config:DecoderConfig,generation:&AtomicU64,latest:&Mutex<Option<(u64,DecodedFrame)>>,frame_id:&mut u64,mut au:QueuedAccessUnit,output:&DirectVideoOutput,queue:&Receiver<QueuedAccessUnit>,m:&VideoMetrics) {
         let current=au.generation;
         if generation.load(Ordering::Acquire)!=current{return;}
-        if self.generation.is_some_and(|g|g!=current){*decoder=None;m.decoder_backend.store(0,Ordering::Release);self.reset();}
+        if self.blocked_generation==Some(current){m.gv13_blocked_aus.fetch_add(1,Ordering::Relaxed);return;}
+        if self.blocked_generation.is_some(){self.reset();}
+        if self.generation.is_some_and(|g|g!=current){*decoder=None;m.decoder_backend.store(0,Ordering::Release);self.reset();output.discard_pending();}
+        if au.enqueued_at.elapsed().as_micros() as u64>timing::GV13_MAX_QUEUE_AGE_US{
+            m.gv13_stale_queue.fetch_add(1,Ordering::Relaxed);
+            self.request_resync(decoder,output,m,generation,current,"old compressed queue");return;
+        }
         if decoder.is_none(){
             if !au.clean_idr{return;}
             match HwVideoDecoder::new(config){Ok(d)=>{m.decoder_backend.store(d.backend_id(),Ordering::Release);m.decoder_rebuilds.fetch_add(1,Ordering::Relaxed);*decoder=Some(d);},Err(e)=>{self.fault(decoder,m,&format!("{e:#}"));return;}}
@@ -99,6 +120,7 @@ impl Scheduler {
             Ok(Ok(None))=>{m.no_frame.fetch_add(1,Ordering::Relaxed);drop(target);}
             _=>{drop(target);if !m.au_normalization_disabled.swap(true,Ordering::Relaxed){crate::log_stream!("GV07 normalization disabled after real decode fault");}self.fault(decoder,m,&match result{Ok(Err(e))=>format!("{e:#}"),_=>"decoder panic".into()});return;}
         }
+        if self.needs_resync(){self.request_resync(decoder,output,m,generation,current,"sustained stale or unmatched output");return;}
         // B437 no-pull is a clean-stream baseline, not a live recovery policy.
         // When actual matched PTS lag exceeds one AU, retrieve additional
         // ready pictures using the internal GET API (no dummy input).
@@ -125,6 +147,7 @@ impl Scheduler {
                         m.lab_picture_ready.record(elapsed);
                         self.internal_drain.observe(self.seq,true,us);
                         self.publish(id,target,latest,frame_id,m,generation,current);
+                        if self.needs_resync(){self.request_resync(decoder,output,m,generation,current,"stale internal drain");return;}
                         if us>5_000{break;}
                     },
                     Ok(Ok(_))=>{
@@ -180,13 +203,19 @@ impl Scheduler {
         }
     }
     fn publish(&mut self,id:u64,target:super::super::DirectVideoTargetGuard<'_>,latest:&Mutex<Option<(u64,DecodedFrame)>>,frame_id:&mut u64,m:&VideoMetrics,generation:&AtomicU64,current:u64){
-        let Some(i)=self.pending.iter().position(|x|x.0==id)else{m.public_unknown_pts.fetch_add(1,Ordering::Relaxed);m.lab_unmatched.fetch_add(1,Ordering::Relaxed);return;};
+        let Some(i)=self.pending.iter().position(|x|x.0==id)else{m.public_unknown_pts.fetch_add(1,Ordering::Relaxed);m.lab_unmatched.fetch_add(1,Ordering::Relaxed);self.bad_output_run=self.bad_output_run.saturating_add(1);return;};
         let (_,enqueued,submitted,ordinal)=self.pending.remove(i).unwrap();
         if id<=self.last_output || generation.load(Ordering::Acquire)!=current{return;}
         self.last_output=id;self.last_output_seq=ordinal;self.ever_output=true;
         // Outputs older than the newest published PTS can never be shown.
         // Keep their compressed references untouched; retire telemetry only.
         self.pending.retain(|x|x.0>id);
+        if enqueued.elapsed().as_micros() as u64>timing::GV13_MAX_PICTURE_AGE_US{
+            m.gv13_stale_pictures.fetch_add(1,Ordering::Relaxed);
+            self.bad_output_run=self.bad_output_run.saturating_add(1);
+            return;
+        }
+        self.bad_output_run=0;
         m.lab_decoder_age.record(submitted.elapsed());m.lab_pts_distance.record(Duration::from_millis(self.seq.saturating_sub(ordinal)));
         let (texture_index,generation)=target.publish(Some(enqueued));*frame_id+=1;
         if let Ok(mut s)=latest.lock(){*s=Some((*frame_id,DecodedFrame{texture_index,generation}));}

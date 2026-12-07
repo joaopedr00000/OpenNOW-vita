@@ -225,6 +225,14 @@ impl DirectVideoOutput {
         self.frame_displayed.notify_all();
     }
 
+    /// Discard unpublished output from a failed generation, not the displayed texture.
+    pub fn discard_pending(&self){
+        if let Ok(mut state)=self.state.lock(){
+            state.pending=None;state.pending_published_at=None;state.pending_au_at=None;
+        }
+        self.frame_displayed.notify_all();
+    }
+
     pub fn has_pending(&self) -> bool {
         self.state.try_lock().map(|state| !state.retiring && state.pending.is_some()).unwrap_or(false)
     }
@@ -314,6 +322,11 @@ pub struct VideoMetrics {
     pub gv10_drain_empty: AtomicU64,
     pub gv10_drain_faults: AtomicU64,
     pub gv10_drain_target_busy: AtomicU64,
+    pub gv13_recovery_requests: AtomicU64,
+    pub gv13_queue_purged: AtomicU64,
+    pub gv13_stale_pictures: AtomicU64,
+    pub gv13_stale_queue: AtomicU64,
+    pub gv13_blocked_aus: AtomicU64,
     /// Access units accepted into the decode queue.
     pub submitted: AtomicU64,
     /// Access units rejected because the queue was already full - i.e.

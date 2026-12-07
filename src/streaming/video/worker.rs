@@ -63,6 +63,7 @@ struct DecoderOutputState {
 
 pub struct VideoDecodeWorker {
     access_units: Sender<QueuedAccessUnit>,
+    purge_access_units: Receiver<QueuedAccessUnit>,
     commands: Sender<DecoderCommand>,
     generation: Arc<AtomicU64>,
     metrics: Arc<VideoMetrics>,
@@ -83,6 +84,7 @@ impl VideoDecodeWorker {
             HwVideoDecoder::new(config).context("failed to create hardware H264 decoder")?;
         direct_output.decoder_ready.store(true, Ordering::Release);
         let (access_units, worker_access_units) = bounded(AU_QUEUE_CAP);
+        let purge_access_units=worker_access_units.clone();
         let (commands, worker_commands) = unbounded();
         let generation = Arc::new(AtomicU64::new(0));
         let worker_generation = Arc::clone(&generation);
@@ -120,6 +122,7 @@ impl VideoDecodeWorker {
 
         Ok(Self {
             access_units,
+            purge_access_units,
             commands,
             generation,
             metrics,
@@ -155,17 +158,23 @@ impl VideoDecodeWorker {
 
     /// Drops queued frames and **recreates the hardware decoder**.
     pub fn reset_decoder(&self) {
-        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.begin_resync();
         let _ = self.commands.send(DecoderCommand::Reset);
     }
 
     pub fn begin_resync(&self) {
+        // Peer is the sole producer. Invalidate first, then purge the previous
+        // generation before the next IDR can enter the bounded queue.
         self.generation.fetch_add(1, Ordering::AcqRel);
+        while self.purge_access_units.try_recv().is_ok(){
+            self.metrics.gv13_queue_purged.fetch_add(1,Ordering::Relaxed);
+        }
     }
 
     /// True once per batch of new decode errors since the last call.
     pub fn take_decode_failure(&self) -> bool {
-        let errors = self.metrics.decode_errors.load(Ordering::Relaxed);
+        let errors = self.metrics.decode_errors.load(Ordering::Acquire)
+            .saturating_add(self.metrics.gv13_recovery_requests.load(Ordering::Acquire));
         self.acked_decode_errors.swap(errors, Ordering::Relaxed) != errors
     }
 }

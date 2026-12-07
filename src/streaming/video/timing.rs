@@ -509,3 +509,24 @@ impl InternalDrain {
         assert_eq!(d.limit(14,11,16667,0,0),2);
     }
 }
+
+
+// Local freshness guard. AU age starts at the client decode queue, not capture
+// on the server. Never drop an individual compressed reference and continue.
+pub(crate) const GV13_MAX_PICTURE_AGE_US:u64=100_000;
+pub(crate) const GV13_MAX_QUEUE_AGE_US:u64=120_000;
+pub(crate) fn gv13_recovery_needed(bad_run:u8,lag:u64,oldest_age_us:u64)->bool{
+    bad_run>=6 || (lag>=12 && oldest_age_us>=150_000)
+}
+#[cfg(test)]
+mod gv13_tests {
+    use super::*;
+    #[test]fn recovery_requires_sustained_bad_output_or_deep_backlog(){
+        assert!(!gv13_recovery_needed(1,1,150_000));
+        assert!(!gv13_recovery_needed(5,11,150_000));
+        assert!(!gv13_recovery_needed(0,12,149_999));
+        assert!(gv13_recovery_needed(0,12,150_000));
+        assert!(gv13_recovery_needed(6,1,0));
+        assert!(GV13_MAX_PICTURE_AGE_US<GV13_MAX_QUEUE_AGE_US);
+    }
+}

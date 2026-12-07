@@ -479,11 +479,13 @@ async fn run_peer(
             None
         }
     };
+    let partial_experiment=std::path::Path::new("ux0:/data/opennow/gv13-partial-input").exists();
+    let partial_lifetime=if partial_experiment{ri_caps.partial_reliable_threshold_ms.min(50)}else{ri_caps.partial_reliable_threshold_ms};
     let partial_input_channel_id = match pc.create_data_channel(
         "input_channel_partially_reliable",
         Some(rtc::data_channel::RTCDataChannelInit {
             ordered: false,
-            max_packet_life_time: Some(ri_caps.partial_reliable_threshold_ms),
+            max_packet_life_time: Some(partial_lifetime),
             ..Default::default()
         }),
     ) {
@@ -497,7 +499,7 @@ async fn run_peer(
     };
     let mut partial_input_ready = false;
     let mut partial_sequence: u16 = 0;
-    let force_reliable=std::path::Path::new("ux0:/data/opennow/gv12-reliable-input").exists();
+    let force_reliable=!partial_experiment || std::path::Path::new("ux0:/data/opennow/gv12-reliable-input").exists();
     let mut last_route_partial:Option<bool>=None;
     let mut partial_sent=0u64;
     let mut reliable_sent=0u64;
@@ -1079,8 +1081,9 @@ async fn run_peer(
                     log_stream!("GV08 fast_pulls={} fast_hits={} feed_accelerated={} feed_saved_us={} previous_texture_held_until_present=true",m.gv08_fast_pulls.load(Ordering::Relaxed),m.gv08_fast_hits.load(Ordering::Relaxed),m.gv08_feed_accelerated.load(Ordering::Relaxed),m.gv08_feed_saved_us.load(Ordering::Relaxed));
                     log_stream!("GV09 split_submit_n={} split_submit_us={} split_get_n={} split_get_us={} internal_adaptive_drain=true",m.gv09_internal_submit_n.load(Ordering::Relaxed),m.gv09_internal_submit_us.load(Ordering::Relaxed),m.gv09_internal_get_n.load(Ordering::Relaxed),m.gv09_internal_get_us.load(Ordering::Relaxed));
                     log_stream!("GV10 internal_drain_calls={} hits={} empty={} faults={} target_busy={}",m.gv10_drain_calls.load(Ordering::Relaxed),m.gv10_drain_hits.load(Ordering::Relaxed),m.gv10_drain_empty.load(Ordering::Relaxed),m.gv10_drain_faults.load(Ordering::Relaxed),m.gv10_drain_target_busy.load(Ordering::Relaxed));
-                    log_stream!("GV11 input_to_next_dtls_proxy={} duplicate_skips={input_duplicates} priority_breaks={input_priority_breaks} proxy_expired={input_udp_expired} udp_send_errors={udp_send_errors} protocol={} partial_ready={} partial_mask={:#x} partial_lifetime_ms={}",lab_input_next_dtls.take(),input_encoder.protocol_version(),partial_input_ready,ri_caps.partial_reliable_gamepad_mask,ri_caps.partial_reliable_threshold_ms);
+                    log_stream!("GV11 input_to_next_dtls_proxy={} duplicate_skips={input_duplicates} priority_breaks={input_priority_breaks} proxy_expired={input_udp_expired} udp_send_errors={udp_send_errors} protocol={} partial_ready={} partial_mask={:#x} partial_lifetime_ms={}",lab_input_next_dtls.take(),input_encoder.protocol_version(),partial_input_ready,ri_caps.partial_reliable_gamepad_mask,partial_lifetime);
                     log_stream!("GV12 gamepad_partial_sent={partial_sent} reliable_sent={reliable_sent} partial_errors={partial_errors} route={:?} force_reliable={force_reliable}",last_route_partial);
+                    log_stream!("GV13 recovery_requests={} stale_pictures={} stale_queue={} purged_aus={} blocked_aus={} partial_experiment={partial_experiment}",m.gv13_recovery_requests.load(Ordering::Relaxed),m.gv13_stale_pictures.load(Ordering::Relaxed),m.gv13_stale_queue.load(Ordering::Relaxed),m.gv13_queue_purged.load(Ordering::Relaxed),m.gv13_blocked_aus.load(Ordering::Relaxed));
                     input_duplicates=0;input_priority_breaks=0;input_udp_expired=0;udp_send_errors=0;
                     log_stream!("GV03 presented_total={presented} repeated_total={repeated} interval={} video_payload_kbps={video_kbps:.0}",video_output.lab_present_interval.take());
                     log_stream!("GV02 {}", crate::streaming::audio::stats_line());
@@ -1298,7 +1301,7 @@ async fn run_peer(
         if input_ready && let Some(id)=selected_id {
             if last_route_partial!=Some(use_partial){
                 last_gamepad_sent=None;last_route_partial=Some(use_partial);
-                log_stream!("GV12 gamepad_route={} protocol={} lifetime_ms={}",if use_partial{"partial"}else{"reliable"},input_encoder.protocol_version(),ri_caps.partial_reliable_threshold_ms);
+                log_stream!("GV12 gamepad_route={} protocol={} lifetime_ms={}",if use_partial{"partial"}else{"reliable"},input_encoder.protocol_version(),partial_lifetime);
             }
             for (mut input,queued_at) in gamepad_batch.drain(..){
                 // Do not queue identical full-state snapshots faster than the
