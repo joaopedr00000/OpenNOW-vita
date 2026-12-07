@@ -9,6 +9,8 @@ pub(super) struct Scheduler {
     seq:u64,last_pts:u64,last_output:u64,last_submit:Option<Instant>,
     generation:Option<u64>,ever_output:bool,pull_disabled:bool,probe:timing::PullProbe,
     fast_pull:timing::FastPull,
+    internal_drain:timing::InternalDrain,
+    last_output_seq:u64,
 }
 impl Scheduler {
     pub(super) fn reset(&mut self) {let disabled=self.pull_disabled;*self=Self::default();self.pull_disabled=disabled;}
@@ -35,7 +37,7 @@ impl Scheduler {
         let floor30=timing::b426_recovery_30_floor(base,period,self.seq,queue.len(),age,au.clean_idr);
         let old_floor=timing::b429_recovery_60_floor(floor30,period,self.seq,queue.len(),age,au.clean_idr);
         let floor=timing::gv08_floor(old_floor,period,self.seq,queue.len(),age,au.clean_idr);
-        if floor<base{m.public_recovery.fetch_add(1,Ordering::Relaxed);}
+        if !internal && floor<base{m.public_recovery.fetch_add(1,Ordering::Relaxed);}
         let wait=if internal {0}else{self.last_submit.map_or(0,|t|{
             let elapsed=t.elapsed().as_micros() as u64;
             let previous=old_floor.saturating_sub(elapsed);
@@ -97,8 +99,52 @@ impl Scheduler {
             Ok(Ok(None))=>{m.no_frame.fetch_add(1,Ordering::Relaxed);drop(target);}
             _=>{drop(target);if !m.au_normalization_disabled.swap(true,Ordering::Relaxed){crate::log_stream!("GV07 normalization disabled after real decode fault");}self.fault(decoder,m,&match result{Ok(Err(e))=>format!("{e:#}"),_=>"decoder panic".into()});return;}
         }
-        // B437 internal no_pull: one get per real AU, no speculative poll or feed pacing.
-        if internal || self.pull_disabled || !self.ever_output || m.au_normalization_disabled.load(Ordering::Relaxed) {return;}
+        // B437 no-pull is a clean-stream baseline, not a live recovery policy.
+        // When actual matched PTS lag exceeds one AU, retrieve additional
+        // ready pictures using the internal GET API (no dummy input).
+        if internal {
+            if !self.ever_output{return;}
+            let lag=self.seq.saturating_sub(self.last_output_seq);
+            let limit=self.internal_drain.limit(self.seq,lag,period,au.enqueued_at.elapsed().as_micros() as u64,queue.len());
+            for _ in 0..limit {
+                if generation.load(Ordering::Acquire)!=current || !queue.is_empty() || self.seq.saturating_sub(self.last_output_seq)<2 || period.saturating_sub(au.enqueued_at.elapsed().as_micros() as u64)<6_000 {break;}
+                let Some(target)=output.try_lock_decode_target()else{m.gv10_drain_target_busy.fetch_add(1,Ordering::Relaxed);break;};
+                if generation.load(Ordering::Acquire)!=current || !queue.is_empty(){break;}
+                m.gv10_drain_calls.fetch_add(1,Ordering::Relaxed);
+                let at=Instant::now();
+                let result=catch_unwind(AssertUnwindSafe(||decoder.as_mut().unwrap().get_picture(target.target(),target.format())));
+                let elapsed=at.elapsed();
+                let us=elapsed.as_micros()as u64;
+                m.lab_picture.record(elapsed);
+                m.gv09_internal_get_n.fetch_add(1,Ordering::Relaxed);
+                m.gv09_internal_get_us.fetch_add(us,Ordering::Relaxed);
+                if generation.load(Ordering::Acquire)!=current{return;}
+                match result {
+                    Ok(Ok(Some(id))) if id>self.last_output && self.pending.iter().any(|x|x.0==id)=>{
+                        m.gv10_drain_hits.fetch_add(1,Ordering::Relaxed);
+                        m.lab_picture_ready.record(elapsed);
+                        self.internal_drain.observe(self.seq,true,us);
+                        self.publish(id,target,latest,frame_id,m,generation,current);
+                        if us>5_000{break;}
+                    },
+                    Ok(Ok(_))=>{
+                        m.gv10_drain_empty.fetch_add(1,Ordering::Relaxed);
+                        self.internal_drain.observe(self.seq,false,us);
+                        break;
+                    },
+                    Ok(Err(e))=>{
+                        drop(target);m.gv10_drain_faults.fetch_add(1,Ordering::Relaxed);
+                        self.fault(decoder,m,&format!("internal extra get: {e:#}"));return;
+                    },
+                    Err(_)=>{
+                        drop(target);m.gv10_drain_faults.fetch_add(1,Ordering::Relaxed);
+                        self.fault(decoder,m,"internal extra get panic");return;
+                    }
+                }
+            }
+            return;
+        }
+        if self.pull_disabled || !self.ever_output || m.au_normalization_disabled.load(Ordering::Relaxed) {return;}
         let age=||au.enqueued_at.elapsed().as_micros() as u64;
         let fast=self.fast_pull.candidate(self.seq,self.pending.len(),period,au.source_period);
         let (delay,probe)=if fast{(1000,false)}else if let Some(plan)=self.probe.delay(self.seq,self.pending.len(),period,au.source_period,age()){plan}else{return;};
@@ -137,7 +183,10 @@ impl Scheduler {
         let Some(i)=self.pending.iter().position(|x|x.0==id)else{m.public_unknown_pts.fetch_add(1,Ordering::Relaxed);m.lab_unmatched.fetch_add(1,Ordering::Relaxed);return;};
         let (_,enqueued,submitted,ordinal)=self.pending.remove(i).unwrap();
         if id<=self.last_output || generation.load(Ordering::Acquire)!=current{return;}
-        self.last_output=id;self.ever_output=true;
+        self.last_output=id;self.last_output_seq=ordinal;self.ever_output=true;
+        // Outputs older than the newest published PTS can never be shown.
+        // Keep their compressed references untouched; retire telemetry only.
+        self.pending.retain(|x|x.0>id);
         m.lab_decoder_age.record(submitted.elapsed());m.lab_pts_distance.record(Duration::from_millis(self.seq.saturating_sub(ordinal)));
         let (texture_index,generation)=target.publish(Some(enqueued));*frame_id+=1;
         if let Ok(mut s)=latest.lock(){*s=Some((*frame_id,DecodedFrame{texture_index,generation}));}

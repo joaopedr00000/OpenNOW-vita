@@ -474,3 +474,38 @@ pub(crate) fn gv08_fast_budget(period:u64,age:u64,queued:usize,delay:u64)->bool 
         p.observe(35,true,5001);assert!(!p.candidate(98,2,16667,Some(16667)));assert!(p.candidate(99,2,16667,Some(16667)));
     }
 }
+
+// GV10: live GFN may accumulate ready pictures after a burst even though
+// the offline B437 no-pull profile is stable. Drain only already submitted
+// pictures. Keep at least one nominal frame of headroom for the next AU.
+#[derive(Default)]
+pub(crate) struct InternalDrain {next:u64,misses:u8}
+impl InternalDrain {
+    pub fn limit(&self,seq:u64,lag:u64,period:u64,elapsed:u64,queued:usize)->usize {
+        if seq<4 || seq<self.next || lag<2 || queued>0 || !(13_000..=40_000).contains(&period) {return 0;}
+        let remaining=period.saturating_sub(elapsed);
+        if remaining<6_000{return 0;}
+        if lag>=5 && remaining>=11_000 {2}else{1}
+    }
+    pub fn observe(&mut self,seq:u64,hit:bool,us:u64){
+        if us>5_000 {self.next=seq.saturating_add(8);self.misses=0;}
+        else if hit {self.next=seq;self.misses=0;}
+        else {self.misses=self.misses.saturating_add(1);self.next=seq.saturating_add(1u64<<self.misses.min(3));}
+    }
+}
+#[cfg(test)]mod gv10_tests {
+    use super::*;
+    #[test]fn drain_bounds(){
+        let mut d=InternalDrain::default();
+        assert_eq!(d.limit(3,11,16667,0,0),0);
+        assert_eq!(d.limit(4,1,16667,0,0),0);
+        assert_eq!(d.limit(4,3,16667,3000,0),1);
+        assert_eq!(d.limit(4,11,16667,3000,0),2);
+        assert_eq!(d.limit(4,11,16667,11000,0),0);
+        assert_eq!(d.limit(4,11,16667,0,1),0);
+        d.observe(4,false,1000);assert_eq!(d.limit(5,11,16667,0,0),0);
+        assert_eq!(d.limit(6,11,16667,0,0),2);
+        d.observe(6,true,6000);assert_eq!(d.limit(13,11,16667,0,0),0);
+        assert_eq!(d.limit(14,11,16667,0,0),2);
+    }
+}

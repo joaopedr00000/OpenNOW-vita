@@ -309,6 +309,11 @@ pub struct VideoMetrics {
     pub gv09_internal_submit_us: AtomicU64,
     pub gv09_internal_get_n: AtomicU64,
     pub gv09_internal_get_us: AtomicU64,
+    pub gv10_drain_calls: AtomicU64,
+    pub gv10_drain_hits: AtomicU64,
+    pub gv10_drain_empty: AtomicU64,
+    pub gv10_drain_faults: AtomicU64,
+    pub gv10_drain_target_busy: AtomicU64,
     /// Access units accepted into the decode queue.
     pub submitted: AtomicU64,
     /// Access units rejected because the queue was already full - i.e.
