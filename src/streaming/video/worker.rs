@@ -85,6 +85,7 @@ impl VideoDecodeWorker {
         let generation = Arc::new(AtomicU64::new(0));
         let worker_generation = Arc::clone(&generation);
         let metrics = Arc::new(VideoMetrics::default());
+        metrics.decoder_backend.store(decoder.backend_id(), Ordering::Release);
         metrics.decoder_rebuilds.fetch_add(1, Ordering::Relaxed);
         let worker_metrics = Arc::clone(&metrics);
 
@@ -235,6 +236,7 @@ fn run_decode_loop(
         select! {
             recv(commands) -> command => match command {
                 Ok(DecoderCommand::Reset) => {
+                    metrics.decoder_backend.store(0, Ordering::Release);
                     decoder = None;
                     output_state = DecoderOutputState {
                         blank_check_active: true,
@@ -293,7 +295,10 @@ fn submit_queued_access_unit(
         output_state.pts_times.clear();
         output_state.latest_published_pts = 0;
         match HwVideoDecoder::new(config) {
-            Ok(new_decoder) => *decoder = Some(new_decoder),
+            Ok(new_decoder) => {
+                metrics.decoder_backend.store(new_decoder.backend_id(), Ordering::Release);
+                *decoder = Some(new_decoder);
+            },
             Err(error) => {
                 eprintln!("failed to recreate H264 decoder: {error:#}");
                 return;
@@ -335,6 +340,7 @@ fn submit_queued_access_unit(
             eprintln!("H264 AU submit error, recreating decoder: {error:#}");
             if !metrics.au_normalization_disabled.swap(true, Ordering::Relaxed) { crate::log_stream!("GV02 disabled AU normalization after decoder error"); }
             metrics.decode_errors.fetch_add(1, Ordering::Relaxed);
+            metrics.decoder_backend.store(0, Ordering::Release);
             *decoder = None;
             output_state.picture_pending = false;
             return;
@@ -343,6 +349,7 @@ fn submit_queued_access_unit(
             eprintln!("H264 decoder panicked on submit; recreating on next frame");
             if !metrics.au_normalization_disabled.swap(true, Ordering::Relaxed) { crate::log_stream!("GV02 disabled AU normalization after decoder error"); }
             metrics.decode_errors.fetch_add(1, Ordering::Relaxed);
+            metrics.decoder_backend.store(0, Ordering::Release);
             *decoder = None;
             output_state.picture_pending = false;
             return;
@@ -483,6 +490,7 @@ fn drain_picture(
             eprintln!("H264 get_picture error, recreating decoder: {error:#}");
             if !metrics.au_normalization_disabled.swap(true, Ordering::Relaxed) { crate::log_stream!("GV02 disabled AU normalization after decoder error"); }
             metrics.decode_errors.fetch_add(1, Ordering::Relaxed);
+            metrics.decoder_backend.store(0, Ordering::Release);
             *decoder = None;
             output_state.picture_pending = false;
         }
@@ -490,6 +498,7 @@ fn drain_picture(
             eprintln!("H264 decoder panicked on get_picture; recreating on next frame");
             if !metrics.au_normalization_disabled.swap(true, Ordering::Relaxed) { crate::log_stream!("GV02 disabled AU normalization after decoder error"); }
             metrics.decode_errors.fetch_add(1, Ordering::Relaxed);
+            metrics.decoder_backend.store(0, Ordering::Release);
             *decoder = None;
             output_state.picture_pending = false;
         }

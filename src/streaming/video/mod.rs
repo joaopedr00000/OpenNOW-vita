@@ -275,6 +275,9 @@ impl DirectVideoTargetGuard<'_> {
 /// Counters for every place a frame can be lost between RTP and the screen.
 #[derive(Default)]
 pub struct VideoMetrics {
+    // Actual successfully created decoder, not the requested preference.
+    // 0 = unavailable, 1 = public, 2 = internal.
+    pub decoder_backend: AtomicU8,
     /// Access units accepted into the decode queue.
     pub submitted: AtomicU64,
     /// Access units rejected because the queue was already full - i.e.

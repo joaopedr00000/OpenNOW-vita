@@ -1028,8 +1028,9 @@ async fn run_peer(
                     );
                 }
 
+                let backend = match m.decoder_backend.load(Ordering::Acquire) { 1 => "public", 2 => "internal", _ => "unavailable" };
                 let line = format!(
-                    "fps:{display_fps:.0} decfps:{fps:.0} repeat:{repeat_fps:.0} video_kbps:{video_kbps:.0} kbps:{kbps:.0} loss:{loss_pct:.1}% rtt:{rtt_label} src:{src_rate:.0} sub:{sub:.0} qf:{qfull:.0} dec:{avg_decode_ms:.1}ms wait:{avg_wait_ms:.1}ms jit:{jitter_ms:.1}ms gc:{grace_cap_ms:.0}ms nof:{noframe:.0} err:{errs:.0} reb:{rebuilds} stall:{stalls:.0} rtp:{rtp_rate:.0} drop:{drop_rate:.0} pli:{pli_sent_count}/{rtc_pli_stat} nack:{rtc_nack}({nack_rate:.0}/s) rtx:{rtc_rtx}({rtx_rate:.0}/s) lost:{rtc_lost}(+{lost_delta}) rescue:{rescue_rate:.0}/s expire:{expire_rate:.0}/s wfk:{} in:{} pr:{}",
+                    "backend:{backend} fps:{display_fps:.0} decfps:{fps:.0} repeat:{repeat_fps:.0} video_kbps:{video_kbps:.0} kbps:{kbps:.0} loss:{loss_pct:.1}% rtt:{rtt_label} src:{src_rate:.0} sub:{sub:.0} qf:{qfull:.0} dec:{avg_decode_ms:.1}ms wait:{avg_wait_ms:.1}ms jit:{jitter_ms:.1}ms gc:{grace_cap_ms:.0}ms nof:{noframe:.0} err:{errs:.0} reb:{rebuilds} stall:{stalls:.0} rtp:{rtp_rate:.0} drop:{drop_rate:.0} pli:{pli_sent_count}/{rtc_pli_stat} nack:{rtc_nack}({nack_rate:.0}/s) rtx:{rtc_rtx}({rtx_rate:.0}/s) lost:{rtc_lost}(+{lost_delta}) rescue:{rescue_rate:.0}/s expire:{expire_rate:.0}/s wfk:{} in:{} pr:{}",
                     u8::from(video_rtp.waiting_for_keyframe()),
                     u8::from(input_ready),
                     u8::from(partial_input_ready)
@@ -1044,7 +1045,7 @@ async fn run_peer(
                 if lab_started && lab_last_at.elapsed() >= Duration::from_secs(5) {
                     let window_ms = lab_last_at.elapsed().as_millis();
                     lab_last_at = Instant::now();
-                    log_stream!("OPT01 window_ms={window_ms} rtt_ms={rtt_label} fps={fps:.0} kbps={kbps:.0} jitter_ms={jitter_ms:.1} pli_total={pli_sent_count} dropped_total={dropped_frames_total} decoder_errors_total={} queue_full_total={} retry_polls={} retry_hits={} pts_distance_milli_au={}",
+                    log_stream!("OPT01 backend={backend} window_ms={window_ms} rtt_ms={rtt_label} fps={fps:.0} kbps={kbps:.0} jitter_ms={jitter_ms:.1} pli_total={pli_sent_count} dropped_total={dropped_frames_total} decoder_errors_total={} queue_full_total={} retry_polls={} retry_hits={} pts_distance_milli_au={}",
                         m.decode_errors.load(Ordering::Relaxed), m.queue_full.load(Ordering::Relaxed),
                         m.retry_polls.swap(0, Ordering::Relaxed), m.retry_hits.swap(0, Ordering::Relaxed), m.lab_pts_distance.take());
                     log_stream!("GV02 au_normalized={} au_bypassed={} au_disabled={} log_dropped={} {}", m.au_normalized.load(Ordering::Relaxed), m.au_bypassed.load(Ordering::Relaxed), m.au_normalization_disabled.load(Ordering::Relaxed), crate::logger::dropped(), native_pad::stats());

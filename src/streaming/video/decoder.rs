@@ -489,6 +489,7 @@ mod vita {
 
         pub fn lab_picture_pts(&self) -> Option<u64> { self.lab_returned_pts }
         pub fn supports_picture_poll(&self) -> bool { self.uses_internal }
+        pub fn backend_id(&self) -> u8 { if self.uses_internal { 2 } else { 1 } }
 
         fn picture_layout(
             &self,
@@ -693,6 +694,7 @@ impl HwVideoDecoder {
     }
     pub fn lab_picture_pts(&self) -> Option<u64> { None }
     pub fn supports_picture_poll(&self) -> bool { false }
+    pub fn backend_id(&self) -> u8 { 0 }
 
     pub fn submit_access_unit(&mut self, _access_unit: &[u8]) -> Result<()> {
         anyhow::bail!("hardware H.264 decoder is only available on the PS Vita target")
