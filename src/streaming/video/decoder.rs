@@ -253,12 +253,15 @@ mod vita {
 
         fn initialize(width: u32, height: u32) -> Result<Self> {
             let module_loaded = Self::load_module()?;
-            if std::path::Path::new("ux0:/data/opennow/public-decoder").exists() {
+            let force_internal = std::path::Path::new("ux0:/data/opennow/internal-decoder").exists();
+            crate::log_stream!("GV06 requested_backend={}", if force_internal { "internal" } else { "public" });
+            if !force_internal {
                 match unsafe { Self::initialize_public(width, height) } {
                     Ok(()) => return Ok(Self { module_loaded, backend: LibraryBackend::Public }),
                     Err(error) => {
                         if module_loaded { unsafe { sceSysmoduleUnloadModule(SCE_SYSMODULE_AVCDEC); } }
-                        return Err(error).context("experimental public decoder initialization failed; remove public-decoder marker");
+                        crate::log_error!("GV06 public decoder initialization failed: {error:#}");
+                        return Err(error).context("GV06 public decoder initialization failed; create internal-decoder marker to restore GV05 backend");
                     }
                 }
             }

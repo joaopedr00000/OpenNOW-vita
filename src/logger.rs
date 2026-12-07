@@ -7,27 +7,30 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender, RecvTimeoutError};
 use std::time::{Duration, Instant, SystemTime};
 
-pub const BUILD_ID: &str = "GV05-0040";
+pub const BUILD_ID: &str = "GV06-0041";
 static LOG_OK: AtomicBool = AtomicBool::new(false);
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 enum Event { Line(String, Option<String>), End(SyncSender<()>) }
 static TX: OnceLock<SyncSender<Event>> = OnceLock::new();
+static SESSION_DIR: OnceLock<PathBuf> = OnceLock::new();
 
 pub fn logs_dir() -> PathBuf {
-    if cfg!(target_os = "vita") { PathBuf::from("ux0:/data/opennow/logs/gv05") } else { PathBuf::from("opennow/logs/gv05") }
+    if cfg!(target_os = "vita") { PathBuf::from("ux0:/data/opennow/logs/gv06") } else { PathBuf::from("opennow/logs/gv06") }
 }
-pub fn frame_stats_path() -> PathBuf { logs_dir().join("GV05-frame.log") }
-pub fn build_status() -> &'static str { if LOG_OK.load(Ordering::Acquire) { BUILD_ID } else { "GV05-0040 / LOG ERROR" } }
+pub fn frame_stats_path() -> PathBuf { SESSION_DIR.get().cloned().unwrap_or_else(logs_dir).join("GV06-frame.log") }
+pub fn build_status() -> &'static str { if LOG_OK.load(Ordering::Acquire) { BUILD_ID } else { "GV06-0041 / LOG ERROR" } }
 pub fn dropped() -> u64 { DROPPED.load(Ordering::Relaxed) }
 fn timestamp() -> Duration { SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default() }
 fn open_fresh(path: &std::path::Path) -> Result<File> {
     OpenOptions::new().create(true).write(true).truncate(true).open(path).with_context(|| format!("cannot create {}",path.display()))
 }
 pub fn init() -> Result<()> {
-    let dir=logs_dir(); fs::create_dir_all(&dir)?;
-    let mut stream=open_fresh(&dir.join("GV05-stream.log"))?;
-    let mut frame=open_fresh(&frame_stats_path())?;
     let session=format!("{}-{}",BUILD_ID,timestamp().as_micros());
+    let dir=logs_dir().join(&session);
+    fs::create_dir_all(&dir)?;
+    SESSION_DIR.set(dir.clone()).map_err(|_| anyhow::anyhow!("session directory already initialized"))?;
+    let mut stream=open_fresh(&dir.join("GV06-stream.log"))?;
+    let mut frame=open_fresh(&frame_stats_path())?;
     let header=format!("[BUILD] {BUILD_ID} session={session}\n");
     stream.write_all(header.as_bytes())?; frame.write_all(header.as_bytes())?;
     stream.flush()?; frame.flush()?;
@@ -60,7 +63,7 @@ pub fn init() -> Result<()> {
     LOG_OK.store(true,Ordering::Release);
     let hook=std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {write_log("FATAL",&format!("{info}"));hook(info);}));
-    write_log("INFO",&format!("logger initialized build={BUILD_ID} session={session}"));
+    write_log("INFO",&format!("logger initialized build={BUILD_ID} session={session} path={}",dir.display()));
     Ok(())
 }
 fn enqueue(event:Event) {

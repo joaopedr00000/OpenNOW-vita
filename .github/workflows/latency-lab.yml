@@ -1,8 +1,8 @@
-name: OpenNOW GV05 0040
+name: OpenNOW GV06 0041
 
 on:
   push:
-    branches: ['test/gv05-direct-handoff']
+    branches: ['test/gv06-public-decoder']
 
 permissions:
   contents: read
@@ -27,20 +27,20 @@ jobs:
           RUSTFLAGS: "-C target-feature=-neon"
         run: cargo vita build vpk --release
       - name: Prepare test artifact
-        run: cp target/armv7-sony-vita-newlibeabihf/release/opennow-vita.vpk OpenNOW-GV05-0040.vpk
+        run: cp target/armv7-sony-vita-newlibeabihf/release/opennow-vita.vpk OpenNOW-GV06-0041.vpk
       - name: Validate VPK identity
         run: |
-          unzip -t OpenNOW-GV05-0040.vpk
-          unzip -p OpenNOW-GV05-0040.vpk sce_sys/param.sfo | grep -aF '00.40' >/dev/null
-          unzip -p OpenNOW-GV05-0040.vpk gv05.txt | grep -F 'GV05-0040' >/dev/null
-          grep -aF 'GV05-0040' target/armv7-sony-vita-newlibeabihf/release/opennow-vita.elf >/dev/null
-          unzip -p OpenNOW-GV05-0040.vpk eboot.bin > /tmp/opt01-packaged-eboot.bin
+          unzip -t OpenNOW-GV06-0041.vpk
+          unzip -p OpenNOW-GV06-0041.vpk sce_sys/param.sfo | grep -aF '00.41' >/dev/null
+          unzip -p OpenNOW-GV06-0041.vpk gv06.txt | grep -F 'GV06-0041' >/dev/null
+          grep -aF 'GV06-0041' target/armv7-sony-vita-newlibeabihf/release/opennow-vita.elf >/dev/null
+          unzip -p OpenNOW-GV06-0041.vpk eboot.bin > /tmp/opt01-packaged-eboot.bin
           cmp /tmp/opt01-packaged-eboot.bin target/armv7-sony-vita-newlibeabihf/release/opennow-vita.self
           echo "VPK identity and executable verified"
-          sha256sum OpenNOW-GV05-0040.vpk
+          sha256sum OpenNOW-GV06-0041.vpk
       - uses: actions/upload-artifact@v4
         with:
-          name: OpenNOW-GV05-0040
-          path: OpenNOW-GV05-0040.vpk
+          name: OpenNOW-GV06-0041
+          path: OpenNOW-GV06-0041.vpk
           retention-days: 7
           if-no-files-found: error
