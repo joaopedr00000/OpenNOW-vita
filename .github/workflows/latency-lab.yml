@@ -1,8 +1,8 @@
-name: OpenNOW GV06B 0042
+name: OpenNOW GV07 0043
 
 on:
   push:
-    branches: ['test/gv06-backend-proof']
+    branches: ['test/gv07-b429-public']
 
 permissions:
   contents: read
@@ -22,27 +22,29 @@ jobs:
           /tmp/opennow-au-test
           rustc --edition=2024 --test src/gfn/rtp/h264_integrity.rs -o /tmp/opennow-integrity-test
           /tmp/opennow-integrity-test
+          rustc --edition=2024 --test src/streaming/video/timing.rs -o /tmp/opennow-b429-timing-test
+          /tmp/opennow-b429-timing-test
       - name: Build experimental VPK (no release)
         env:
           RUSTFLAGS: "-C target-feature=-neon"
         run: cargo vita build vpk --release
       - name: Prepare test artifact
-        run: cp target/armv7-sony-vita-newlibeabihf/release/opennow-vita.vpk OpenNOW-GV06B-0042.vpk
+        run: cp target/armv7-sony-vita-newlibeabihf/release/opennow-vita.vpk OpenNOW-GV07-0043.vpk
       - name: Validate VPK identity
         run: |
-          unzip -t OpenNOW-GV06B-0042.vpk
-          unzip -p OpenNOW-GV06B-0042.vpk sce_sys/param.sfo | grep -aF '00.42' >/dev/null
-          unzip -p OpenNOW-GV06B-0042.vpk gv06b.txt | grep -F 'GV06B-0042' >/dev/null
-          grep -aF 'GV06B-0042' target/armv7-sony-vita-newlibeabihf/release/opennow-vita.elf >/dev/null
-          unzip -p OpenNOW-GV06B-0042.vpk eboot.bin > /tmp/opt01-packaged-eboot.bin
+          unzip -t OpenNOW-GV07-0043.vpk
+          unzip -p OpenNOW-GV07-0043.vpk sce_sys/param.sfo | grep -aF '00.43' >/dev/null
+          unzip -p OpenNOW-GV07-0043.vpk gv07.txt | grep -F 'GV07-0043' >/dev/null
+          grep -aF 'GV07-0043' target/armv7-sony-vita-newlibeabihf/release/opennow-vita.elf >/dev/null
+          unzip -p OpenNOW-GV07-0043.vpk eboot.bin > /tmp/opt01-packaged-eboot.bin
           cmp /tmp/opt01-packaged-eboot.bin target/armv7-sony-vita-newlibeabihf/release/opennow-vita.self
           grep -aF 'GV06 requested_backend=' target/armv7-sony-vita-newlibeabihf/release/opennow-vita.elf >/dev/null
           grep -aF 'LABDEF decoder_backend=' target/armv7-sony-vita-newlibeabihf/release/opennow-vita.elf >/dev/null
           echo "VPK identity and decoder diagnostic strings verified"
-          sha256sum OpenNOW-GV06B-0042.vpk
+          sha256sum OpenNOW-GV07-0043.vpk
       - uses: actions/upload-artifact@v4
         with:
-          name: OpenNOW-GV06B-0042
-          path: OpenNOW-GV06B-0042.vpk
+          name: OpenNOW-GV07-0043
+          path: OpenNOW-GV07-0043.vpk
           retention-days: 7
           if-no-files-found: error

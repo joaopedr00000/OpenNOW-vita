@@ -2,13 +2,15 @@
 // src/streaming/video/worker.rs - dedicated decode thread pulling H.264 access units from a
 
 use super::decoder::HwVideoDecoder;
+use super::timing;
+mod public_scheduler;
 use super::{
     DecodedFrame, DecoderConfig, DirectVideoOutput, VideoMetrics, VideoPixelFormat,
     VideoTextureTarget, AU_PTS_STEP,
 };
 use anyhow::{Context, Result};
 use crossbeam_channel::{
-    Receiver, Sender, TryRecvError, TrySendError, after, bounded, never, select, unbounded,
+    Receiver, Sender, TrySendError, after, bounded, never, select_biased, unbounded,
 };
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -17,7 +19,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const AU_QUEUE_CAP: usize = 8; // B429 burst headroom; original recovery still applies
-const AU_QUEUE_FLOOR: usize = 1;
 const PICTURE_POLL_INTERVAL: Duration = Duration::from_millis(1);
 // Bounded extra polls only after a fresh AU; do not spin on reorder-held pictures.
 const EMPTY_POLL_RETRIES: u8 = 0;
@@ -38,6 +39,9 @@ struct QueuedAccessUnit {
     data: Vec<u8>,
     enqueued_at: Instant,
     generation: u64,
+    rtp_timestamp: u32,
+    source_period: Option<u64>,
+    clean_idr: bool,
 }
 
 enum DecoderCommand {
@@ -59,7 +63,6 @@ struct DecoderOutputState {
 
 pub struct VideoDecodeWorker {
     access_units: Sender<QueuedAccessUnit>,
-    drop_oldest: Receiver<QueuedAccessUnit>,
     commands: Sender<DecoderCommand>,
     generation: Arc<AtomicU64>,
     metrics: Arc<VideoMetrics>,
@@ -80,7 +83,6 @@ impl VideoDecodeWorker {
             HwVideoDecoder::new(config).context("failed to create hardware H264 decoder")?;
         direct_output.decoder_ready.store(true, Ordering::Release);
         let (access_units, worker_access_units) = bounded(AU_QUEUE_CAP);
-        let drop_oldest = worker_access_units.clone();
         let (commands, worker_commands) = unbounded();
         let generation = Arc::new(AtomicU64::new(0));
         let worker_generation = Arc::clone(&generation);
@@ -118,7 +120,6 @@ impl VideoDecodeWorker {
 
         Ok(Self {
             access_units,
-            drop_oldest,
             commands,
             generation,
             metrics,
@@ -132,54 +133,23 @@ impl VideoDecodeWorker {
         Arc::clone(&self.metrics)
     }
 
-    pub fn submit_access_unit(
-        &self,
-        data: Vec<u8>,
-        source_frame_duration_us: Option<u64>,
-    ) -> bool {
-        let source_fps = source_frame_duration_us
-            .filter(|duration| *duration > 0)
-            .map(|duration| 1_000_000 / duration)
-            .unwrap_or(u64::from(self.preferred_fps));
-        let extra_capacity = source_fps
-            .saturating_sub(30)
-            .min(25)
-            .saturating_mul((AU_QUEUE_CAP - AU_QUEUE_FLOOR) as u64)
-            .saturating_add(12)
-            / 25;
-        let pending_limit = AU_QUEUE_FLOOR + extra_capacity as usize;
-
-        let access_unit = QueuedAccessUnit {
-            data,
-            enqueued_at: Instant::now(),
-            generation: self.generation.load(Ordering::Acquire),
-        };
-
-        if self.access_units.len() >= pending_limit {
-            self.metrics.queue_full.fetch_add(1, Ordering::Relaxed);
-            match self.drop_oldest.try_recv() {
-                Ok(_) | Err(TryRecvError::Empty) => {}
-                Err(TryRecvError::Disconnected) => return false,
-            }
+    pub fn submit_access_unit(&self,data:Vec<u8>,source_frame_duration_us:Option<u64>)->bool {
+        self.submit_timed_access_unit(data,source_frame_duration_us,0,false)
+    }
+    pub fn submit_timed_access_unit(&self,data:Vec<u8>,source_period:Option<u64>,rtp_timestamp:u32,clean_idr:bool)->bool {
+        let nominal=source_period.or(Some(1_000_000/u64::from(self.preferred_fps.max(1))));
+        let period=timing::feed_period_us(nominal,source_period);
+        let limit=timing::b429_queue_limit(timing::queue_limit(nominal,true,clean_idr),period).min(AU_QUEUE_CAP);
+        // B429: never discard an already accepted compressed reference.
+        if self.access_units.len()>=limit {
+            self.metrics.queue_full.fetch_add(1,Ordering::Relaxed);
+            return false;
         }
-
-        match self.access_units.try_send(access_unit) {
-            Ok(()) => {
-                self.metrics.submitted.fetch_add(1, Ordering::Relaxed);
-                true
-            }
-            Err(TrySendError::Full(access_unit)) => {
-                self.metrics.queue_full.fetch_add(1, Ordering::Relaxed);
-                let _ = self.drop_oldest.try_recv();
-                match self.access_units.try_send(access_unit) {
-                    Ok(()) => {
-                        self.metrics.submitted.fetch_add(1, Ordering::Relaxed);
-                        true
-                    }
-                    Err(_) => false,
-                }
-            }
-            Err(TrySendError::Disconnected(_)) => false,
+        let unit=QueuedAccessUnit{data,enqueued_at:Instant::now(),generation:self.generation.load(Ordering::Acquire),rtp_timestamp,source_period:nominal,clean_idr};
+        match self.access_units.try_send(unit){
+            Ok(())=>{self.metrics.submitted.fetch_add(1,Ordering::Relaxed);true},
+            Err(TrySendError::Full(_))=>{self.metrics.queue_full.fetch_add(1,Ordering::Relaxed);false},
+            Err(TrySendError::Disconnected(_))=>false,
         }
     }
 
@@ -221,6 +191,7 @@ fn run_decode_loop(
     metrics.au_normalization_disabled.store(std::path::Path::new("ux0:/data/opennow/original-au").exists(), Ordering::Relaxed);
     crate::log_stream!("GV02 au_normalization={} ", !metrics.au_normalization_disabled.load(Ordering::Relaxed));
     let mut frame_id: u64 = 0;
+    let mut public=public_scheduler::Scheduler::default();
     let mut output_state = DecoderOutputState {
         blank_check_active: true,
         ..DecoderOutputState::default()
@@ -233,11 +204,12 @@ fn run_decode_loop(
             never()
         };
 
-        select! {
+        select_biased! {
             recv(commands) -> command => match command {
                 Ok(DecoderCommand::Reset) => {
                     metrics.decoder_backend.store(0, Ordering::Release);
                     decoder = None;
+                    public.reset();
                     output_state = DecoderOutputState {
                         blank_check_active: true,
                         ..DecoderOutputState::default()
@@ -248,6 +220,10 @@ fn run_decode_loop(
             },
             recv(access_units) -> access_unit => {
                 let Ok(access_unit) = access_unit else { break };
+                if metrics.decoder_backend.load(Ordering::Acquire)==1 || (decoder.is_none() && !std::path::Path::new("ux0:/data/opennow/internal-decoder").exists()) {
+                    public.process(&mut decoder,config,&generation,&latest_frame,&mut frame_id,access_unit,&direct_output,&access_units,&metrics);
+                    continue;
+                }
                 submit_queued_access_unit(
                     &mut decoder,
                     config,

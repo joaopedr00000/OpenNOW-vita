@@ -8,6 +8,7 @@ mod au_normalize;
 #[cfg(target_os = "vita")]
 mod memory;
 mod worker;
+mod timing;
 pub mod lab;
 
 #[cfg(target_os = "vita")]
@@ -278,6 +279,14 @@ pub struct VideoMetrics {
     // Actual successfully created decoder, not the requested preference.
     // 0 = unavailable, 1 = public, 2 = internal.
     pub decoder_backend: AtomicU8,
+    pub public_pulls: AtomicU64,
+    pub public_pull_hits: AtomicU64,
+    pub public_pull_faults: AtomicU64,
+    pub public_pull_skipped: AtomicU64,
+    pub public_paced_us: AtomicU64,
+    pub public_recovery: AtomicU64,
+    pub public_unknown_pts: AtomicU64,
+    pub public_target_misses: AtomicU64,
     /// Access units accepted into the decode queue.
     pub submitted: AtomicU64,
     /// Access units rejected because the queue was already full - i.e.

@@ -486,7 +486,7 @@ pub async fn run(mut app: App) -> Result<()> {
         frame_stats.record(tick_elapsed, build_ui_elapsed, tessellate_elapsed, paint_stats);
         if live_video {
             // At most one B429 direct wake with an already consumed overlay.
-            let fast_deadline = loop_started_at + TARGET_FRAME_TIME;
+            let fast_deadline = last_present + TARGET_FRAME_TIME;
             if full_output.textures_delta.set.is_empty() && full_output.textures_delta.free.is_empty()
                 && let Some(output) = &wake_output
                 && Instant::now() < fast_deadline {
@@ -503,7 +503,9 @@ pub async fn run(mut app: App) -> Result<()> {
                             frame_stats.record(Duration::ZERO, Duration::ZERO, Duration::ZERO, fast);
                             break;
                         }
-                        let wait = fast_deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(2));
+                        event_pump.pump_events();
+                        if let (Some(peer),Some(controller))=(streaming_peer,controller.as_ref()) {peer.send_gamepad(gamepad_snapshot(controller,&rear_touch,&stick_zones));}
+                        let wait = fast_deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(4));
                         tokio::select! { _ = output.frame_ready.notified()=>{}, _=tokio::time::sleep(wait)=>{} }
                     }
                 }

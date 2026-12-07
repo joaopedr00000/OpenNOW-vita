@@ -382,12 +382,12 @@ mod vita {
                     );
                 }
                 release_reserved_decoder_cdram();
-                let frame_memory = CdramBlock::allocate_with_alignments(
-                    "opennow_hw_video_frame",
-                    decoder_info.frameMemSize,
-                    CODEC_MEMORY_ALIGNMENT,
-                    256 * 1024,
-                )?;
+                if decoder_info.frameMemSize == 0 { bail!("AVCDEC returned zero frame memory"); }
+                let frame_memory = if uses_internal {
+                    CdramBlock::allocate_with_alignments("opennow_hw_video_frame", decoder_info.frameMemSize, CODEC_MEMORY_ALIGNMENT, 256 * 1024)?
+                } else {
+                    CdramBlock::allocate("opennow_public_frame", decoder_info.frameMemSize).or_else(|_| CdramBlock::allocate_phycont("opennow_public_phy", decoder_info.frameMemSize))?
+                };
                 let mut decoder_control = SceAvcdecCtrl {
                     handle: 0,
                     frameBuf: SceAvcdecBuf {
@@ -507,12 +507,12 @@ mod vita {
                 VideoPixelFormat::Iyuv => (
                     SCE_AVCDEC_PIXELFORMAT_YUV420_RASTER as u32,
                     direct_target.pitch,
-                    self.width.saturating_mul(self.height) * 3 / 2,
+                    direct_target.pitch.saturating_mul(self.height).saturating_mul(3) / 2,
                 ),
                 VideoPixelFormat::Nv12 => (
                     SCE_AVCDEC_PIXELFORMAT_YUV420_PACKED_RASTER as u32,
                     direct_target.pitch,
-                    self.width.saturating_mul(self.height) * 3 / 2,
+                    direct_target.pitch.saturating_mul(self.height).saturating_mul(3) / 2,
                 ),
                 VideoPixelFormat::Rgba8888 => (
                     SCE_AVCDEC_PIXELFORMAT_RGBA8888 as u32,
@@ -566,7 +566,7 @@ mod vita {
                             [output_ptr.cast(), std::ptr::null_mut()]
                         }
                         VideoPixelFormat::Iyuv | VideoPixelFormat::Nv12 => [output_ptr.cast(), unsafe {
-                            output_ptr.add((self.width * self.height) as usize).cast()
+                            output_ptr.add((output_pitch * self.height) as usize).cast()
                         }],
                     },
                 },
@@ -619,6 +619,36 @@ mod vita {
                 let returned_pts =
                     ((picture.info.pts.upper as u64) << 32) | picture.info.pts.lower as u64;
                 Ok(Some(returned_pts))
+            }
+        }
+
+        // B429 direct public path, one real AU or an explicit empty AU.
+        pub fn public_picture(&mut self, data: Option<&mut Vec<u8>>, target: VideoTextureTarget, format: VideoPixelFormat, pts: u64) -> Result<Option<u64>> {
+            if self.uses_internal { bail!("public_picture called on internal decoder"); }
+            let pull = data.is_none();
+            let (ptr, size) = if let Some(data) = data {
+                let size = super::super::timing::pad_access_unit(data).map_err(anyhow::Error::msg)?;
+                self.next_au_seq = self.next_au_seq.saturating_add(1);
+                (data.as_mut_ptr().cast::<c_void>(),size)
+            } else { (std::ptr::null_mut(),0) };
+            unsafe {
+                let (pixel_type, pitch, output_ptr) = self.picture_layout(target, format)?;
+                let mut picture = self.build_picture(pixel_type,pitch,output_ptr,format);
+                picture.frame.opt.rgba.cscCoefficient = 0;
+                picture.info.pts.upper=u32::MAX; picture.info.pts.lower=u32::MAX;
+                let mut picture_ptr = &mut picture as *mut SceAvcdecPicture;
+                let mut array = SceAvcdecArrayPicture{numOfOutput:0,numOfElm:1,pPicture:&mut picture_ptr};
+                let ts = SceVideodecTimeStamp{upper:(pts>>32) as u32,lower:pts as u32};
+                let au = SceAvcdecAu{pts:ts,dts:SceVideodecTimeStamp{upper:(pts>>32) as u32,lower:pts as u32},es:SceAvcdecBuf{pBuf:ptr,size}};
+                let ret=sceAvcdecDecode(&self.decoder.ctrl,&au,&mut array);
+                if ret<0 { bail!("GV07 public decode pull={pull} failed: {ret:#x}"); }
+                if array.numOfOutput==0 {return Ok(None);}
+                if array.numOfOutput!=1 || picture_ptr!=&mut picture as *mut SceAvcdecPicture {bail!("GV07 invalid output count or pointer");}
+                if picture.frame.framePitch!=pitch || picture.frame.pixelType!=pixel_type {bail!("GV07 unexpected output layout");}
+                let actual=((picture.info.pts.upper as u64)<<32)|picture.info.pts.lower as u64;
+                if actual==u64::MAX || actual==0 || actual>pts {bail!("GV07 invalid returned PTS {actual} (input {pts})");}
+                self.log_picture_layout(&picture);
+                Ok(Some(actual))
             }
         }
 
@@ -695,6 +725,7 @@ impl HwVideoDecoder {
     pub fn lab_picture_pts(&self) -> Option<u64> { None }
     pub fn supports_picture_poll(&self) -> bool { false }
     pub fn backend_id(&self) -> u8 { 0 }
+    pub fn public_picture(&mut self, _data: Option<&mut Vec<u8>>, _target: VideoTextureTarget, _format: VideoPixelFormat, _pts: u64) -> Result<Option<u64>> { anyhow::bail!("public AVCDEC requires Vita") }
 
     pub fn submit_access_unit(&mut self, _access_unit: &[u8]) -> Result<()> {
         anyhow::bail!("hardware H.264 decoder is only available on the PS Vita target")

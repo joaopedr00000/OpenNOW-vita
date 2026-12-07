@@ -35,6 +35,7 @@ pub struct VideoSampleStats {
 
 pub(crate) trait VideoAuSink {
     fn submit_access_unit(&self, data: Vec<u8>, source_frame_duration_us: Option<u64>) -> bool;
+    fn submit_timed_access_unit(&self,data:Vec<u8>,period:Option<u64>,_timestamp:u32,_idr:bool)->bool {self.submit_access_unit(data,period)}
     fn begin_resync(&self);
     fn take_decode_failure(&self) -> bool {
         false
@@ -46,6 +47,7 @@ impl VideoAuSink for VideoDecodeWorker {
         VideoDecodeWorker::submit_access_unit(self, data, source_frame_duration_us)
     }
 
+    fn submit_timed_access_unit(&self,data:Vec<u8>,period:Option<u64>,timestamp:u32,idr:bool)->bool {VideoDecodeWorker::submit_timed_access_unit(self,data,period,timestamp,idr)}
     fn begin_resync(&self) {
         VideoDecodeWorker::begin_resync(self);
     }
@@ -607,8 +609,12 @@ impl VideoRtp {
             self.damage_score = self.damage_score.saturating_sub(1);
         }
 
-        if !sink.submit_access_unit(data, self.source_frame_duration_us) {
+        if !sink.submit_timed_access_unit(data, stats.source_frame_duration_us.or(self.source_frame_duration_us), timestamp, unit.has_idr) {
+            // Saturation lost a reference: keep accepted prefix, gate further dependent AUs.
+            self.waiting_for_keyframe = true;
+            *keyframe_requested = true;
             stats.dropped = stats.dropped.saturating_add(1);
+            sink.begin_resync();
         }
     }
 
@@ -849,14 +855,14 @@ mod tests {
         assert_eq!(rtp.integrity_stats().1,1);
     }
     #[test]
-    fn queue_full_does_not_request_keyframe() {
+    fn queue_full_requests_clean_reference() {
         let sink = FakeSink::new();
         *sink.accept.borrow_mut() = false;
         let mut rtp = VideoRtp::new(960, 544);
         let mut pli = false;
         let stats = rtp.receive_into(&sink, pkt(1, 90000, true), &mut pli, 1_000);
         assert_eq!(stats.dropped, 1);
-        assert!(!pli);
+        assert!(pli && rtp.waiting_for_keyframe());
     }
 
     #[test]

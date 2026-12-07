@@ -1,0 +1,107 @@
+//! B429 public decode scheduler adapted to GFN RTP and OpenNOW telemetry.
+//! MPL-2.0, GreenVita XConsole e4853be6b2e137ce3b09c67d192a84e2895167d1.
+use super::*;
+#[derive(Default)]
+pub(super) struct Scheduler {
+    clock:timing::PtsClock,
+    cadence:timing::FeedCadence,
+    pending:VecDeque<(u64,Instant,Instant,u64)>,
+    seq:u64,last_pts:u64,last_output:u64,last_submit:Option<Instant>,
+    generation:Option<u64>,ever_output:bool,pull_disabled:bool,probe:timing::PullProbe,
+}
+impl Scheduler {
+    pub(super) fn reset(&mut self) {let disabled=self.pull_disabled;*self=Self::default();self.pull_disabled=disabled;}
+    fn fault(&mut self,decoder:&mut Option<HwVideoDecoder>,m:&VideoMetrics,reason:&str) {
+        crate::log_stream!("GV07 public recovery: {reason}");
+        m.decode_errors.fetch_add(1,Ordering::Relaxed);
+        m.decoder_backend.store(0,Ordering::Release);
+        *decoder=None;self.reset();
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn process(&mut self,decoder:&mut Option<HwVideoDecoder>,config:DecoderConfig,generation:&AtomicU64,latest:&Mutex<Option<(u64,DecodedFrame)>>,frame_id:&mut u64,mut au:QueuedAccessUnit,output:&DirectVideoOutput,queue:&Receiver<QueuedAccessUnit>,m:&VideoMetrics) {
+        let current=au.generation;
+        if generation.load(Ordering::Acquire)!=current{return;}
+        if self.generation.is_some_and(|g|g!=current){*decoder=None;m.decoder_backend.store(0,Ordering::Release);self.reset();}
+        if decoder.is_none(){
+            if !au.clean_idr{return;}
+            match HwVideoDecoder::new(config){Ok(d)=>{m.decoder_backend.store(d.backend_id(),Ordering::Release);m.decoder_rebuilds.fetch_add(1,Ordering::Relaxed);*decoder=Some(d);},Err(e)=>{self.fault(decoder,m,&format!("{e:#}"));return;}}
+        }
+        self.generation=Some(current);
+        let (period,_)=self.cadence.observe(au.source_period);
+        let age=au.enqueued_at.elapsed().as_micros() as u64;
+        let base=timing::recovery_floor_us(period,self.seq,queue.len(),age);
+        let floor30=timing::b426_recovery_30_floor(base,period,self.seq,queue.len(),age,au.clean_idr);
+        let floor=timing::b429_recovery_60_floor(floor30,period,self.seq,queue.len(),age,au.clean_idr);
+        if floor<base{m.public_recovery.fetch_add(1,Ordering::Relaxed);}
+        let wait=self.last_submit.map_or(0,|t|floor.saturating_sub(t.elapsed().as_micros() as u64));
+        if wait>0 {std::thread::sleep(Duration::from_micros(wait));m.public_paced_us.fetch_add(wait,Ordering::Relaxed);}
+        if generation.load(Ordering::Acquire)!=current{return;}
+        let t0=Instant::now();
+        // Reserve before handing over compressed data. No staging overwrite.
+        let target=loop {
+            if generation.load(Ordering::Acquire)!=current{return;}
+            if let Some(t)=output.try_lock_decode_target(){break t;}
+            if t0.elapsed()>=Duration::from_millis(12){m.public_target_misses.fetch_add(1,Ordering::Relaxed);self.fault(decoder,m,"no free output target; wait for IDR");return;}
+            std::thread::sleep(Duration::from_micros(500));
+        };
+        m.lab_target.record(t0.elapsed());m.lab_queue.record(au.enqueued_at.elapsed());
+        if !m.au_normalization_disabled.load(Ordering::Relaxed){
+            match super::super::au_normalize::normalize(&mut au.data){
+                super::super::au_normalize::Normalized::Applied=>{m.au_normalized.fetch_add(1,Ordering::Relaxed);},
+                super::super::au_normalize::Normalized::Bypassed=>{m.au_bypassed.fetch_add(1,Ordering::Relaxed);},
+            }
+        }
+        let pts=self.clock.next(au.rtp_timestamp,Some(period));self.last_pts=pts;
+        self.seq=self.seq.saturating_add(1);
+        let started=Instant::now();self.last_submit=Some(started);
+        if self.pending.len()==32{self.pending.pop_front();}
+        self.pending.push_back((pts,au.enqueued_at,started,self.seq));
+        let result=catch_unwind(AssertUnwindSafe(||decoder.as_mut().unwrap().public_picture(Some(&mut au.data),target.target(),target.format(),pts)));
+        let elapsed=started.elapsed();m.lab_submit.record(elapsed);m.lab_picture.record(elapsed);m.decode_us.fetch_add(elapsed.as_micros() as u64,Ordering::Relaxed);m.decode_calls.fetch_add(1,Ordering::Relaxed);
+        if generation.load(Ordering::Acquire)!=current{return;}
+        match result {
+            Ok(Ok(Some(id)))=>{m.lab_picture_ready.record(elapsed);self.publish(id,target,latest,frame_id,m,generation,current);}
+            Ok(Ok(None))=>{m.no_frame.fetch_add(1,Ordering::Relaxed);drop(target);}
+            _=>{drop(target);if !m.au_normalization_disabled.swap(true,Ordering::Relaxed){crate::log_stream!("GV07 normalization disabled after real decode fault");}self.fault(decoder,m,&match result{Ok(Err(e))=>format!("{e:#}"),_=>"decoder panic".into()});return;}
+        }
+        if self.pull_disabled || !self.ever_output || m.au_normalization_disabled.load(Ordering::Relaxed) {return;}
+        let age=||au.enqueued_at.elapsed().as_micros() as u64;
+        let Some((delay,probe))=self.probe.delay(self.seq,self.pending.len(),period,au.source_period,age()) else{return;};
+        if !timing::pull_budget(period,age(),queue.len(),delay){m.public_pull_skipped.fetch_add(1,Ordering::Relaxed);return;}
+        let wait_start=Instant::now();
+        loop{
+            let left=delay.saturating_sub(wait_start.elapsed().as_micros() as u64);if left==0{break;}
+            if generation.load(Ordering::Acquire)!=current || !timing::pull_budget(period,age(),queue.len(),left){m.public_pull_skipped.fetch_add(1,Ordering::Relaxed);return;}
+            std::thread::sleep(Duration::from_micros(left.min(2000)));
+        }
+        if generation.load(Ordering::Acquire)!=current || !timing::pull_budget(period,age(),queue.len(),0) || (probe && output.has_pending()){m.public_pull_skipped.fetch_add(1,Ordering::Relaxed);return;}
+        let Some(target)=output.try_lock_decode_target()else{m.public_pull_skipped.fetch_add(1,Ordering::Relaxed);return;};
+        if !queue.is_empty()||generation.load(Ordering::Acquire)!=current{return;}
+        m.public_pulls.fetch_add(1,Ordering::Relaxed);
+        let start=Instant::now();
+        let result=catch_unwind(AssertUnwindSafe(||decoder.as_mut().unwrap().public_picture(None,target.target(),target.format(),self.last_pts)));
+        let elapsed=start.elapsed();m.lab_picture.record(elapsed);
+        if generation.load(Ordering::Acquire)!=current{return;}
+        match result {
+            Ok(Ok(Some(id)))=>{
+                let matched=self.pending.iter().find(|x|x.0==id).map(|x|x.1.elapsed().as_micros() as u64);
+                if id<=self.last_output || matched.is_none(){m.public_pull_faults.fetch_add(1,Ordering::Relaxed);self.pull_disabled=true;return;}
+                if probe{self.probe.observe(self.seq,delay,matched,elapsed.as_micros() as u64,wait_start.elapsed().as_micros() as u64);}
+                m.public_pull_hits.fetch_add(1,Ordering::Relaxed);m.lab_picture_ready.record(elapsed);
+                self.publish(id,target,latest,frame_id,m,generation,current);
+            },
+            Ok(Ok(None))=>{if probe{self.probe.observe(self.seq,delay,None,elapsed.as_micros() as u64,wait_start.elapsed().as_micros() as u64);}},
+            Ok(Err(e))=>{self.pull_disabled=true;m.public_pull_faults.fetch_add(1,Ordering::Relaxed);crate::log_stream!("GV07 pulls disabled: {e:#}");},
+            Err(_)=>{drop(target);self.pull_disabled=true;m.public_pull_faults.fetch_add(1,Ordering::Relaxed);self.fault(decoder,m,"pull panic");}
+        }
+    }
+    fn publish(&mut self,id:u64,target:super::super::DirectVideoTargetGuard<'_>,latest:&Mutex<Option<(u64,DecodedFrame)>>,frame_id:&mut u64,m:&VideoMetrics,generation:&AtomicU64,current:u64){
+        let Some(i)=self.pending.iter().position(|x|x.0==id)else{m.public_unknown_pts.fetch_add(1,Ordering::Relaxed);m.lab_unmatched.fetch_add(1,Ordering::Relaxed);return;};
+        let (_,enqueued,submitted,ordinal)=self.pending.remove(i).unwrap();
+        if id<=self.last_output || generation.load(Ordering::Acquire)!=current{return;}
+        self.last_output=id;self.ever_output=true;
+        m.lab_decoder_age.record(submitted.elapsed());m.lab_pts_distance.record(Duration::from_millis(self.seq.saturating_sub(ordinal)));
+        let (texture_index,generation)=target.publish(Some(enqueued));*frame_id+=1;
+        if let Ok(mut s)=latest.lock(){*s=Some((*frame_id,DecodedFrame{texture_index,generation}));}
+    }
+}

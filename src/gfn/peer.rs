@@ -1052,6 +1052,7 @@ async fn run_peer(
                     let (invalid_payloads,strict_resyncs)=video_rtp.integrity_stats();
                     log_stream!("GV04 invalid_payloads={invalid_payloads} strict_resyncs={strict_resyncs}");
                     log_stream!("GV05 direct_wakes={} handoff=reserved_unlocked",video_output.direct_wakes.load(Ordering::Relaxed));
+                    log_stream!("GV07 public_pulls={} hits={} faults={} skipped={} paced_us={} recovery={} unknown_pts={} target_misses={}",m.public_pulls.load(Ordering::Relaxed),m.public_pull_hits.load(Ordering::Relaxed),m.public_pull_faults.load(Ordering::Relaxed),m.public_pull_skipped.load(Ordering::Relaxed),m.public_paced_us.load(Ordering::Relaxed),m.public_recovery.load(Ordering::Relaxed),m.public_unknown_pts.load(Ordering::Relaxed),m.public_target_misses.load(Ordering::Relaxed));
                     log_stream!("GV03 presented_total={presented} repeated_total={repeated} interval={} video_payload_kbps={video_kbps:.0}",video_output.lab_present_interval.take());
                     log_stream!("GV02 {}", crate::streaming::audio::stats_line());
                     log_stream!("LAB01 window_ms={window_ms} au_queue={} submit={} get_picture={} picture_ready={} target_acquire={} publish_to_select={} input_enqueue_to_channel={} input_coalesced={} input_send_errors={}",
