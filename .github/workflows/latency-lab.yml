@@ -1,8 +1,8 @@
-name: OpenNOW GV08 0044
+name: OpenNOW GV09 0045
 
 on:
   push:
-    branches: ['test/gv08-low-latency-public']
+    branches: ['test/gv09-b437-internal']
 
 permissions:
   contents: read
@@ -29,22 +29,22 @@ jobs:
           RUSTFLAGS: "-C target-feature=-neon"
         run: cargo vita build vpk --release
       - name: Prepare test artifact
-        run: cp target/armv7-sony-vita-newlibeabihf/release/opennow-vita.vpk OpenNOW-GV08-0044.vpk
+        run: cp target/armv7-sony-vita-newlibeabihf/release/opennow-vita.vpk OpenNOW-GV09-0045.vpk
       - name: Validate VPK identity
         run: |
-          unzip -t OpenNOW-GV08-0044.vpk
-          unzip -p OpenNOW-GV08-0044.vpk sce_sys/param.sfo | grep -aF '00.44' >/dev/null
-          unzip -p OpenNOW-GV08-0044.vpk gv08.txt | grep -F 'GV08-0044' >/dev/null
-          grep -aF 'GV08-0044' target/armv7-sony-vita-newlibeabihf/release/opennow-vita.elf >/dev/null
-          unzip -p OpenNOW-GV08-0044.vpk eboot.bin > /tmp/opt01-packaged-eboot.bin
+          unzip -t OpenNOW-GV09-0045.vpk
+          unzip -p OpenNOW-GV09-0045.vpk sce_sys/param.sfo | grep -aF '00.45' >/dev/null
+          unzip -p OpenNOW-GV09-0045.vpk gv09.txt | grep -F 'GV09-0045' >/dev/null
+          grep -aF 'GV09-0045' target/armv7-sony-vita-newlibeabihf/release/opennow-vita.elf >/dev/null
+          unzip -p OpenNOW-GV09-0045.vpk eboot.bin > /tmp/opt01-packaged-eboot.bin
           cmp /tmp/opt01-packaged-eboot.bin target/armv7-sony-vita-newlibeabihf/release/opennow-vita.self
           grep -aF 'GV06 requested_backend=' target/armv7-sony-vita-newlibeabihf/release/opennow-vita.elf >/dev/null
           grep -aF 'LABDEF decoder_backend=' target/armv7-sony-vita-newlibeabihf/release/opennow-vita.elf >/dev/null
           echo "VPK identity and decoder diagnostic strings verified"
-          sha256sum OpenNOW-GV08-0044.vpk
+          sha256sum OpenNOW-GV09-0045.vpk
       - uses: actions/upload-artifact@v4
         with:
-          name: OpenNOW-GV08-0044
-          path: OpenNOW-GV08-0044.vpk
+          name: OpenNOW-GV09-0045
+          path: OpenNOW-GV09-0045.vpk
           retention-days: 7
           if-no-files-found: error

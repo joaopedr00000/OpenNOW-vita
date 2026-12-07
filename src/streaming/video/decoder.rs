@@ -78,11 +78,15 @@ mod vita {
     }
 
     #[repr(C)]
+    // B437 native ABI, confirmed in the six-API hardware lab.
     struct SceVideodecCtrl {
-        reserved: [u8; 24],
-        vaddr: SceUIntVAddr,
-        size: u32,
+        mem_buf: SceAvcdecBuf,
+        mem_uid: SceUID,
+        va_context: SceUIntVAddr,
+        context_size: u32,
     }
+    #[cfg(target_pointer_width="32")]
+    const _: () = assert!(size_of::<SceVideodecCtrl>() == 20);
 
     struct CodecEngineMemory {
         _block: CdramBlock,
@@ -92,14 +96,12 @@ mod vita {
 
     impl CodecEngineMemory {
         unsafe fn allocate(size: u32) -> Result<Self> {
-            let block = CdramBlock::allocate_with_alignments(
-                "opennow_avcdec_codec",
-                size,
-                CODEC_MEMORY_ALIGNMENT,
-                CODEC_MEMORY_ALIGNMENT,
-            )?;
+            if size == 0 || size > 64*1024*1024 { bail!("invalid internal codec memory {size}"); }
+            let block = CdramBlock::allocate_phycont("opennow_avcdec_codec",size)?;
+            if (block.ptr as usize) % CODEC_MEMORY_ALIGNMENT as usize != 0 {bail!("codec PHYCONT base not 1MiB aligned");}
             let block_size = block.capacity();
-            let vaddr_size = size.div_ceil(CODEC_VADDR_ALIGNMENT) * CODEC_VADDR_ALIGNMENT;
+            crate::log_stream!("GV09 codec_pool=PHYCONT_NC requested={size} allocated={block_size}");
+            let vaddr_size = size;
             let unmap_uid = unsafe { sceCodecEngineOpenUnmapMemBlock(block.ptr.cast(), block_size) };
             if unmap_uid <= 0 {
                 bail!("sceCodecEngineOpenUnmapMemBlock failed: {unmap_uid:#x}");
@@ -202,10 +204,8 @@ mod vita {
             let low_delay_ret = unsafe {
                 sceAvcdecSetLowDelayModeNongameapp(SCE_VIDEODEC_TYPE_HW_AVCDEC, AVCDEC_DELAY_MODE_LOW)
             };
-            crate::log_stream!("OPT01 avcdec_low_delay_result={low_delay_ret:#x}");
-            if low_delay_ret < 0 {
-                eprintln!("sceAvcdecSetLowDelayModeNongameapp failed: {low_delay_ret:#x}; continuing");
-            }
+            crate::log_stream!("GV09 API_TRACE config_rc={config_ret:#x} mode_rc={mode_ret:#x} lowdelay_rc={low_delay_ret:#x}");
+            if low_delay_ret < 0 { bail!("sceAvcdecSetLowDelayModeNongameapp failed: {low_delay_ret:#x}"); }
 
             let mut codec_size = 0;
             let query_ret = unsafe {
@@ -221,12 +221,9 @@ mod vita {
 
             release_reserved_decoder_cdram();
             let codec_memory = unsafe { CodecEngineMemory::allocate(codec_size)? };
-            let vaddr_size = codec_size.div_ceil(CODEC_VADDR_ALIGNMENT) * CODEC_VADDR_ALIGNMENT;
-            let mut control = SceVideodecCtrl {
-                reserved: [0; 24],
-                vaddr: codec_memory.vaddr,
-                size: vaddr_size,
-            };
+            let mut control: SceVideodecCtrl = unsafe { std::mem::zeroed() };
+            control.va_context=codec_memory.vaddr;
+            control.context_size=codec_size;
 
             let ret = unsafe {
                 sceVideodecInitLibraryWithUnmapMemInternal(
@@ -253,55 +250,19 @@ mod vita {
 
         fn initialize(width: u32, height: u32) -> Result<Self> {
             let module_loaded = Self::load_module()?;
-            let force_internal = std::path::Path::new("ux0:/data/opennow/internal-decoder").exists();
-            crate::log_stream!("GV06 requested_backend={}", if force_internal { "internal" } else { "public" });
-            if !force_internal {
-                match unsafe { Self::initialize_public(width, height) } {
-                    Ok(()) => return Ok(Self { module_loaded, backend: LibraryBackend::Public }),
-                    Err(error) => {
-                        if module_loaded { unsafe { sceSysmoduleUnloadModule(SCE_SYSMODULE_AVCDEC); } }
-                        crate::log_error!("GV06 public decoder initialization failed: {error:#}");
-                        return Err(error).context("GV06 public decoder initialization failed; create internal-decoder marker to restore GV05 backend");
-                    }
-                }
-            }
-
-            match unsafe { Self::try_initialize_internal(width, height) } {
-                Ok(codec_memory) => {
-                    eprintln!("AVCDEC backend: internal (DecodeAuInternal)");
-                    Ok(Self {
-                        module_loaded,
-                        backend: LibraryBackend::Internal {
-                            _codec_memory: codec_memory,
-                        },
-                    })
-                }
-                Err(internal_error) => {
-                    eprintln!(
-                        "AVCDEC internal init failed ({internal_error:#}); falling back to public InitLibrary"
-                    );
-                    unsafe {
-                        sceVideodecTermLibrary(SCE_VIDEODEC_TYPE_HW_AVCDEC);
-                    }
-                    match unsafe { Self::initialize_public(width, height) } {
-                        Ok(()) => {
-                            eprintln!("AVCDEC backend: public (sceAvcdecDecode)");
-                            Ok(Self {
-                                module_loaded,
-                                backend: LibraryBackend::Public,
-                            })
-                        }
-                        Err(public_error) => {
-                            if module_loaded {
-                                unsafe {
-                                    sceSysmoduleUnloadModule(SCE_SYSMODULE_AVCDEC);
-                                }
-                            }
-                            Err(public_error).context(format!(
-                                "public fallback also failed after internal error: {internal_error:#}"
-                            ))
-                        }
-                    }
+            // New explicit comparison marker avoids reusing old public-decoder flags.
+            let public=std::path::Path::new("ux0:/data/opennow/gv09-public-decoder").exists();
+            crate::log_stream!("GV06 requested_backend={}",if public {"public"}else{"internal"});
+            let result=if public {
+                unsafe {Self::initialize_public(width,height)}.map(|_|LibraryBackend::Public)
+            } else {
+                unsafe {Self::try_initialize_internal(width,height)}.map(|m|LibraryBackend::Internal{_codec_memory:m})
+            };
+            match result {
+                Ok(backend)=>Ok(Self{module_loaded,backend}),
+                Err(e)=>{
+                    if module_loaded{unsafe{sceSysmoduleUnloadModule(SCE_SYSMODULE_AVCDEC);}}
+                    Err(e).context("GV09 requested decoder initialization failed (no automatic fallback)")
                 }
             }
         }
@@ -382,17 +343,14 @@ mod vita {
                     );
                 }
                 release_reserved_decoder_cdram();
-                if decoder_info.frameMemSize == 0 { bail!("AVCDEC returned zero frame memory"); }
-                let frame_memory = if uses_internal {
-                    CdramBlock::allocate_with_alignments("opennow_hw_video_frame", decoder_info.frameMemSize, CODEC_MEMORY_ALIGNMENT, 256 * 1024)?
-                } else {
-                    CdramBlock::allocate("opennow_public_frame", decoder_info.frameMemSize).or_else(|_| CdramBlock::allocate_phycont("opennow_public_phy", decoder_info.frameMemSize))?
-                };
+                if decoder_info.frameMemSize == 0 || decoder_info.frameMemSize >64*1024*1024 { bail!("AVCDEC invalid frame memory {}",decoder_info.frameMemSize); }
+                let frame_memory=CdramBlock::allocate_phycont("opennow_gv09_frame",decoder_info.frameMemSize)?;
+                crate::log_stream!("GV09 frame_pool=PHYCONT_NC requested={} allocated={} backend={}",decoder_info.frameMemSize,frame_memory.capacity(),if uses_internal{"internal"}else{"public"});
                 let mut decoder_control = SceAvcdecCtrl {
                     handle: 0,
                     frameBuf: SceAvcdecBuf {
                         pBuf: frame_memory.ptr.cast(),
-                        size: decoder_info.frameMemSize,
+                        size: frame_memory.capacity(),
                     },
                 };
                 let ret = if uses_internal {
@@ -472,6 +430,15 @@ mod vita {
             }
         }
 
+        pub fn internal_submit_timed(&mut self,data:&mut Vec<u8>,pts:u64)->Result<()> {
+            if !self.uses_internal {bail!("internal submit on public decoder");}
+            let size=super::super::timing::pad_access_unit(data).map_err(anyhow::Error::msg)?;
+            let mut au=SceAvcdecAu{pts:SceVideodecTimeStamp{upper:(pts>>32)as u32,lower:pts as u32},dts:SceVideodecTimeStamp{upper:(pts>>32)as u32,lower:pts as u32},es:SceAvcdecBuf{pBuf:data.as_mut_ptr().cast(),size}};
+            let ret=unsafe{sceAvcdecDecodeAuInternal(&mut self.decoder.ctrl,&mut au,&mut self.decoder_timeout)};
+            if ret<0{bail!("DecodeAuInternal: {ret:#x}");}
+            self.next_au_seq=self.next_au_seq.saturating_add(1);
+            Ok(())
+        }
         pub fn get_picture(
             &mut self,
             direct_target: VideoTextureTarget,
@@ -596,10 +563,13 @@ mod vita {
                     numOfElm: 1,
                     pPicture: &mut picture_ptr,
                 };
+                picture.info.pts.upper=u32::MAX;picture.info.pts.lower=u32::MAX;
+                let mut wp:SceAvcdecPicture=std::mem::zeroed();
+                let mut wp_ptr=&mut wp as *mut SceAvcdecPicture;
                 let mut work_picture = SceAvcdecArrayPicture {
                     numOfOutput: 0,
                     numOfElm: 0,
-                    pPicture: std::ptr::null_mut(),
+                    pPicture: &mut wp_ptr,
                 };
 
                 let ret = sceAvcdecDecodeGetPictureWithWorkPictureInternal(
@@ -611,13 +581,13 @@ mod vita {
                 if ret < 0 {
                     bail!("sceAvcdecDecodeGetPictureWithWorkPictureInternal failed: {ret:#x}");
                 }
-                if array_picture.numOfOutput == 0 {
-                    return Ok(None);
-                }
+                if work_picture.numOfOutput!=0 {bail!("unexpected internal work-picture output");}
+                if array_picture.numOfOutput == 0 { return Ok(None); }
+                if array_picture.numOfOutput!=1 || picture_ptr!=&mut picture as *mut SceAvcdecPicture {bail!("invalid internal picture count or pointer");}
+                if picture.frame.framePitch!=output_pitch || picture.frame.pixelType!=pixel_type {bail!("unexpected internal picture layout");}
+                let returned_pts=((picture.info.pts.upper as u64)<<32)|picture.info.pts.lower as u64;
+                if returned_pts==0 || returned_pts==u64::MAX {bail!("invalid internal PTS");}
                 self.log_picture_layout(&picture);
-
-                let returned_pts =
-                    ((picture.info.pts.upper as u64) << 32) | picture.info.pts.lower as u64;
                 Ok(Some(returned_pts))
             }
         }
@@ -725,6 +695,7 @@ impl HwVideoDecoder {
     pub fn lab_picture_pts(&self) -> Option<u64> { None }
     pub fn supports_picture_poll(&self) -> bool { false }
     pub fn backend_id(&self) -> u8 { 0 }
+    pub fn internal_submit_timed(&mut self,_data:&mut Vec<u8>,_pts:u64)->Result<()> {anyhow::bail!("internal AVCDEC requires Vita")}
     pub fn public_picture(&mut self, _data: Option<&mut Vec<u8>>, _target: VideoTextureTarget, _format: VideoPixelFormat, _pts: u64) -> Result<Option<u64>> { anyhow::bail!("public AVCDEC requires Vita") }
 
     pub fn submit_access_unit(&mut self, _access_unit: &[u8]) -> Result<()> {

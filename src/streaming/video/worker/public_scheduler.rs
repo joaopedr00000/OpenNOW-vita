@@ -13,7 +13,7 @@ pub(super) struct Scheduler {
 impl Scheduler {
     pub(super) fn reset(&mut self) {let disabled=self.pull_disabled;*self=Self::default();self.pull_disabled=disabled;}
     fn fault(&mut self,decoder:&mut Option<HwVideoDecoder>,m:&VideoMetrics,reason:&str) {
-        crate::log_stream!("GV07 public recovery: {reason}");
+        crate::log_stream!("GV09 decoder recovery: {reason}");
         m.decode_errors.fetch_add(1,Ordering::Relaxed);
         m.decoder_backend.store(0,Ordering::Release);
         *decoder=None;self.reset();
@@ -28,6 +28,7 @@ impl Scheduler {
             match HwVideoDecoder::new(config){Ok(d)=>{m.decoder_backend.store(d.backend_id(),Ordering::Release);m.decoder_rebuilds.fetch_add(1,Ordering::Relaxed);*decoder=Some(d);},Err(e)=>{self.fault(decoder,m,&format!("{e:#}"));return;}}
         }
         self.generation=Some(current);
+        let internal=decoder.as_ref().is_some_and(|d|d.backend_id()==2);
         let (period,_)=self.cadence.observe(au.source_period);
         let age=au.enqueued_at.elapsed().as_micros() as u64;
         let base=timing::recovery_floor_us(period,self.seq,queue.len(),age);
@@ -35,13 +36,13 @@ impl Scheduler {
         let old_floor=timing::b429_recovery_60_floor(floor30,period,self.seq,queue.len(),age,au.clean_idr);
         let floor=timing::gv08_floor(old_floor,period,self.seq,queue.len(),age,au.clean_idr);
         if floor<base{m.public_recovery.fetch_add(1,Ordering::Relaxed);}
-        let wait=self.last_submit.map_or(0,|t|{
+        let wait=if internal {0}else{self.last_submit.map_or(0,|t|{
             let elapsed=t.elapsed().as_micros() as u64;
             let previous=old_floor.saturating_sub(elapsed);
             let wait=timing::gv08_feed_wait(floor,period,self.seq,elapsed,age,au.clean_idr);
             if wait<previous {m.gv08_feed_saved_us.fetch_add(previous-wait,Ordering::Relaxed);m.gv08_feed_accelerated.fetch_add(1,Ordering::Relaxed);}
             wait
-        });
+        })};
         if wait>0 {std::thread::sleep(Duration::from_micros(wait));m.public_paced_us.fetch_add(wait,Ordering::Relaxed);}
         if generation.load(Ordering::Acquire)!=current{return;}
         let t0=Instant::now();
@@ -64,15 +65,40 @@ impl Scheduler {
         let started=Instant::now();self.last_submit=Some(started);
         if self.pending.len()==32{self.pending.pop_front();}
         self.pending.push_back((pts,au.enqueued_at,started,self.seq));
-        let result=catch_unwind(AssertUnwindSafe(||decoder.as_mut().unwrap().public_picture(Some(&mut au.data),target.target(),target.format(),pts)));
-        let elapsed=started.elapsed();m.lab_submit.record(elapsed);m.lab_picture.record(elapsed);m.decode_us.fetch_add(elapsed.as_micros() as u64,Ordering::Relaxed);m.decode_calls.fetch_add(1,Ordering::Relaxed);
+        let mut picture_elapsed=Duration::ZERO;
+        let result=catch_unwind(AssertUnwindSafe(||{
+            let d=decoder.as_mut().unwrap();
+            if internal {
+                let at=Instant::now();
+                let submitted=d.internal_submit_timed(&mut au.data,pts);
+                let submit_elapsed=at.elapsed();
+                m.lab_submit.record(submit_elapsed);
+                m.gv09_internal_submit_n.fetch_add(1,Ordering::Relaxed);
+                m.gv09_internal_submit_us.fetch_add(submit_elapsed.as_micros()as u64,Ordering::Relaxed);
+                submitted?;
+                if generation.load(Ordering::Acquire)!=current{return Ok(None);}
+                let at=Instant::now();
+                let picture=d.get_picture(target.target(),target.format());
+                picture_elapsed=at.elapsed();
+                m.gv09_internal_get_n.fetch_add(1,Ordering::Relaxed);
+                m.gv09_internal_get_us.fetch_add(picture_elapsed.as_micros()as u64,Ordering::Relaxed);
+                picture
+            }else{
+                let picture=d.public_picture(Some(&mut au.data),target.target(),target.format(),pts);
+                picture_elapsed=started.elapsed();
+                m.lab_submit.record(picture_elapsed);
+                picture
+            }
+        }));
+        let elapsed=started.elapsed();m.lab_picture.record(picture_elapsed);m.decode_us.fetch_add(elapsed.as_micros() as u64,Ordering::Relaxed);m.decode_calls.fetch_add(1,Ordering::Relaxed);
         if generation.load(Ordering::Acquire)!=current{return;}
         match result {
-            Ok(Ok(Some(id)))=>{m.lab_picture_ready.record(elapsed);self.publish(id,target,latest,frame_id,m,generation,current);}
+            Ok(Ok(Some(id)))=>{m.lab_picture_ready.record(picture_elapsed);self.publish(id,target,latest,frame_id,m,generation,current);}
             Ok(Ok(None))=>{m.no_frame.fetch_add(1,Ordering::Relaxed);drop(target);}
             _=>{drop(target);if !m.au_normalization_disabled.swap(true,Ordering::Relaxed){crate::log_stream!("GV07 normalization disabled after real decode fault");}self.fault(decoder,m,&match result{Ok(Err(e))=>format!("{e:#}"),_=>"decoder panic".into()});return;}
         }
-        if self.pull_disabled || !self.ever_output || m.au_normalization_disabled.load(Ordering::Relaxed) {return;}
+        // B437 internal no_pull: one get per real AU, no speculative poll or feed pacing.
+        if internal || self.pull_disabled || !self.ever_output || m.au_normalization_disabled.load(Ordering::Relaxed) {return;}
         let age=||au.enqueued_at.elapsed().as_micros() as u64;
         let fast=self.fast_pull.candidate(self.seq,self.pending.len(),period,au.source_period);
         let (delay,probe)=if fast{(1000,false)}else if let Some(plan)=self.probe.delay(self.seq,self.pending.len(),period,au.source_period,age()){plan}else{return;};

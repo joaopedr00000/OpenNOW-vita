@@ -192,59 +192,18 @@ fn run_decode_loop(
     crate::log_stream!("GV02 au_normalization={} ", !metrics.au_normalization_disabled.load(Ordering::Relaxed));
     let mut frame_id: u64 = 0;
     let mut public=public_scheduler::Scheduler::default();
-    let mut output_state = DecoderOutputState {
-        blank_check_active: true,
-        ..DecoderOutputState::default()
-    };
-
     loop {
-        let picture_poll = if output_state.picture_pending {
-            after(PICTURE_POLL_INTERVAL)
-        } else {
-            never()
-        };
-
         select_biased! {
             recv(commands) -> command => match command {
                 Ok(DecoderCommand::Reset) => {
                     metrics.decoder_backend.store(0, Ordering::Release);
-                    decoder = None;
-                    public.reset();
-                    output_state = DecoderOutputState {
-                        blank_check_active: true,
-                        ..DecoderOutputState::default()
-                    };
-                    continue;
-                }
-                Ok(DecoderCommand::Stop) | Err(_) => break,
+                    decoder=None;public.reset();
+                },
+                Ok(DecoderCommand::Stop)|Err(_)=>break,
             },
             recv(access_units) -> access_unit => {
-                let Ok(access_unit) = access_unit else { break };
-                if metrics.decoder_backend.load(Ordering::Acquire)==1 || (decoder.is_none() && !std::path::Path::new("ux0:/data/opennow/internal-decoder").exists()) {
-                    public.process(&mut decoder,config,&generation,&latest_frame,&mut frame_id,access_unit,&direct_output,&access_units,&metrics);
-                    continue;
-                }
-                submit_queued_access_unit(
-                    &mut decoder,
-                    config,
-                    &generation,
-                    &latest_frame,
-                    &mut frame_id,
-                    access_unit,
-                    &direct_output,
-                    &mut output_state,
-                    &metrics,
-                );
-            },
-            recv(picture_poll) -> _ => {
-                drain_picture(
-                    &mut decoder,
-                    &latest_frame,
-                    &mut frame_id,
-                    &direct_output,
-                    &mut output_state,
-                    &metrics,
-                );
+                let Ok(access_unit)=access_unit else {break};
+                public.process(&mut decoder,config,&generation,&latest_frame,&mut frame_id,access_unit,&direct_output,&access_units,&metrics);
             }
         }
     }
