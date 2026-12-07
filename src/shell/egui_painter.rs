@@ -27,7 +27,11 @@ pub struct SdlEguiPainter {
     vertices: Vec<sdl2::render::Vertex>,
     indices: Vec<i32>,
     scratch: Vec<u8>,
+    prepared: Vec<PreparedMesh>,
 }
+
+#[derive(Default)]
+struct PreparedMesh {clip:Option<Rect>,texture_id:Option<egui::TextureId>,vertices:Vec<sdl2::render::Vertex>,indices:Vec<i32>}
 
 struct SdlEguiTexture {
     texture: sdl2::render::Texture,
@@ -52,60 +56,41 @@ pub struct PaintStats {
 }
 
 impl SdlEguiPainter {
-    pub fn paint(
-        &mut self,
-        canvas: &mut sdl2::render::Canvas<sdl2::video::Window>,
-        screen_size: [u32; 2],
-        pixels_per_point: f32,
-        primitives: &[egui::ClippedPrimitive],
-        textures_delta: &egui::TexturesDelta,
-    ) -> Result<PaintStats> {
-        let texture_apply_started_at = std::time::Instant::now();
-        let textures_uploaded = self.apply_textures(canvas, primitives, textures_delta);
-        let texture_apply_secs = texture_apply_started_at.elapsed().as_secs_f64();
-
-        let geometry_started_at = std::time::Instant::now();
-        let mut draw_calls = 0u32;
-        let mut vertices_drawn = 0u32;
-        let mut current_clip: Option<sdl2::rect::Rect> = None;
-        let mut current_texture_id: Option<egui::TextureId> = None;
-        for clipped_primitive in primitives {
-            let Some(clip_rect) =
-                Self::sdl_clip_rect(clipped_primitive.clip_rect, screen_size, pixels_per_point)
-            else {
-                continue;
-            };
-            let egui::epaint::Primitive::Mesh(mesh) = &clipped_primitive.primitive else {
-                continue;
-            };
-            if mesh.indices.is_empty() || mesh.vertices.is_empty() {
-                continue;
+    // B429: complete texture uploads and vertex conversion before claiming video.
+    // Preserve OpenNOW's icon retry/pool policy and same-texture batching.
+    pub fn prepare(&mut self, canvas:&mut sdl2::render::Canvas<sdl2::video::Window>, screen_size:[u32;2], pixels_per_point:f32, primitives:&[egui::ClippedPrimitive], textures_delta:&egui::TexturesDelta)->PaintStats {
+        let started=std::time::Instant::now();
+        let textures_uploaded=self.apply_textures(canvas,primitives,textures_delta);
+        let texture_apply_secs=started.elapsed().as_secs_f64();
+        let started=std::time::Instant::now();
+        let mut count=0usize;
+        for primitive in primitives {
+            let Some(clip)=Self::sdl_clip_rect(primitive.clip_rect,screen_size,pixels_per_point)else{continue;};
+            let egui::epaint::Primitive::Mesh(mesh)=&primitive.primitive else{continue;};
+            if mesh.indices.is_empty()||mesh.vertices.is_empty(){continue;}
+            let Some(texture)=self.textures.get(&mesh.texture_id)else{continue;};
+            let uv_scale=texture.uv_scale;
+            let same=count>0&&self.prepared[count-1].clip==Some(clip)&&self.prepared[count-1].texture_id==Some(mesh.texture_id);
+            if !same{
+                if count==self.prepared.len(){self.prepared.push(PreparedMesh::default());}
+                let batch=&mut self.prepared[count];batch.clip=Some(clip);batch.texture_id=Some(mesh.texture_id);batch.vertices.clear();batch.indices.clear();count+=1;
             }
-            let uv_scale = match self.textures.get(&mesh.texture_id) {
-                Some(t) => t.uv_scale,
-                None if mesh.texture_id != egui::TextureId::default() => continue,
-                None => egui::vec2(1.0, 1.0),
-            };
-            let same_batch =
-                current_clip == Some(clip_rect) && current_texture_id == Some(mesh.texture_id);
-            if !same_batch {
-                self.flush_batch(canvas, current_texture_id, &mut draw_calls, &mut vertices_drawn);
-                canvas.set_clip_rect(clip_rect);
-                current_clip = Some(clip_rect);
-                current_texture_id = Some(mesh.texture_id);
-            }
-            let base_index = self.vertices.len() as u32;
-            self.vertices.extend(
-                mesh.vertices
-                    .iter()
-                    .map(|vertex| Self::sdl_vertex(vertex, pixels_per_point, uv_scale)),
-            );
-            self.indices
-                .extend(mesh.indices.iter().map(|&i| (base_index + i) as i32));
+            let batch=&mut self.prepared[count-1];let base=batch.vertices.len() as u32;
+            batch.vertices.extend(mesh.vertices.iter().map(|v|Self::sdl_vertex(v,pixels_per_point,uv_scale)));
+            batch.indices.extend(mesh.indices.iter().map(|i|(base+*i) as i32));
         }
-        self.flush_batch(canvas, current_texture_id, &mut draw_calls, &mut vertices_drawn);
-        let geometry_secs = geometry_started_at.elapsed().as_secs_f64();
-
+        self.prepared.truncate(count);
+        PaintStats{texture_apply_secs,geometry_secs:started.elapsed().as_secs_f64(),textures_uploaded,..Default::default()}
+    }
+    pub fn draw_prepared(&mut self,canvas:&mut sdl2::render::Canvas<sdl2::video::Window>,textures_delta:&egui::TexturesDelta,mut stats:PaintStats)->Result<PaintStats>{
+        let started=std::time::Instant::now();
+        let mut clip=None;
+        for batch in &self.prepared{
+            let Some(texture)=batch.texture_id.and_then(|id|self.textures.get(&id))else{continue;};
+            if clip!=batch.clip{canvas.set_clip_rect(batch.clip);clip=batch.clip;}
+            if let Err(e)=canvas.render_geometry(&batch.vertices,Some(&texture.texture),&batch.indices){eprintln!("skipped prepared draw: {e}");}
+            else{stats.draw_calls+=1;stats.vertices_drawn+=batch.vertices.len() as u32;}
+        }
         canvas.set_clip_rect(None);
         for texture_id in &textures_delta.free {
             self.pending.remove(texture_id);
@@ -122,13 +107,9 @@ impl SdlEguiPainter {
                 unsafe { freed.texture.destroy() };
             }
         }
-        Ok(PaintStats {
-            texture_apply_secs,
-            geometry_secs,
-            draw_calls,
-            textures_uploaded,
-            vertices_drawn,
-        })
+
+        stats.geometry_secs+=started.elapsed().as_secs_f64();
+        Ok(stats)
     }
 
     fn is_new_creation(&self, texture_id: egui::TextureId, pos: Option<[usize; 2]>) -> bool {

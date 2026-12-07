@@ -1198,7 +1198,7 @@ async fn run_peer(
             pending_commands.push(command);
         }
 
-        let mut latest_gamepad = None;
+        let mut gamepad_batch:Vec<(GamepadInput,Instant)>=Vec::with_capacity(8);
         mouse_events.clear();
         key_events.clear();
         for command in pending_commands.drain(..) {
@@ -1221,9 +1221,9 @@ async fn run_peer(
                     }
                 }
                 PeerCommand::Gamepad(input, queued_at) => {
-                    if latest_gamepad.replace((input, queued_at)).is_some() {
-                        lab_input_coalesced += 1;
-                    }
+                    if let Some((last,_))=gamepad_batch.last() && last.buttons==input.buttons && last.left_trigger==input.left_trigger && last.right_trigger==input.right_trigger {
+                        *gamepad_batch.last_mut().unwrap()=(input,queued_at);lab_input_coalesced+=1;
+                    }else{if gamepad_batch.len()>=32{gamepad_batch.remove(0);lab_input_coalesced+=1;}gamepad_batch.push((input,queued_at));}
                 }
                 PeerCommand::Mouse(event) => mouse_events.push(event),
                 PeerCommand::Key { key, pressed } => key_events.push((key, pressed)),
@@ -1261,18 +1261,11 @@ async fn run_peer(
                 }
             }
         }
-        if let Some((mut input, queued_at)) = latest_gamepad
-            && input_ready
-            && let Some(id) = input_channel_id
-        {
-            input.timestamp_us = session_clock.elapsed().as_micros() as u64;
-            let packet = input_encoder.encode_gamepad_state(GAMEPAD_BITMAP_PRIMARY, input);
-            if let Some(mut channel) = pc.data_channel(id) {
-                if channel.send(BytesMut::from(&packet[..])).is_ok() {
-                    lab_input.record(queued_at.elapsed());
-                } else {
-                    lab_input_send_errors += 1;
-                }
+        if input_ready && let Some(id)=input_channel_id {
+            for (mut input,queued_at) in gamepad_batch.drain(..){
+                input.timestamp_us=session_clock.elapsed().as_micros() as u64;
+                let packet=input_encoder.encode_gamepad_state(GAMEPAD_BITMAP_PRIMARY,input);
+                if let Some(mut channel)=pc.data_channel(id){if channel.send(BytesMut::from(&packet[..])).is_ok(){lab_input.record(queued_at.elapsed());}else{lab_input_send_errors+=1;}}
             }
         }
         // Mouse goes over the reliable channel, matching GFN's own clients: only gamepad state

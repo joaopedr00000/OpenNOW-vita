@@ -285,25 +285,17 @@ impl VitaSurface {
         Ok(())
     }
 
-    pub fn paint_egui(
-        &mut self,
-        pixels_per_point: f32,
-        primitives: &[egui::ClippedPrimitive],
-        textures_delta: &egui::TexturesDelta,
-    ) -> Result<FramePaintStats> {
+    pub fn prepare_egui(&mut self,pixels_per_point:f32,primitives:&[egui::ClippedPrimitive],delta:&egui::TexturesDelta)->PaintStats {
+        self.egui_painter.prepare(&mut self.canvas,[WIDTH,HEIGHT],pixels_per_point,primitives,delta)
+    }
+    pub fn paint_prepared(&mut self, textures_delta:&egui::TexturesDelta, prepared:PaintStats) -> Result<FramePaintStats> {
         let PaintStats {
             texture_apply_secs,
             geometry_secs,
             draw_calls,
             textures_uploaded,
             vertices_drawn,
-        } = self.egui_painter.paint(
-            &mut self.canvas,
-            [WIDTH, HEIGHT],
-            pixels_per_point,
-            primitives,
-            textures_delta,
-        )?;
+        } = self.egui_painter.draw_prepared(&mut self.canvas,textures_delta,prepared)?;
         let present_started_at = std::time::Instant::now();
         self.canvas.present();
         let present_secs = present_started_at.elapsed().as_secs_f64();

@@ -228,6 +228,7 @@ pub async fn run(mut app: App) -> Result<()> {
     let mut was_streaming = false;
     let mut frame_stats = FrameStats::default();
     let mut last_present = Instant::now();
+    let mut overlay_cache:Option<(Instant,Instant,bool,bool)>=None;
     crate::logger::write_frame_stats("=== OpenNOW-vita frame stats — new session ===");
 
     loop {
@@ -345,6 +346,7 @@ pub async fn run(mut app: App) -> Result<()> {
             None => held_direction = None,
         }
 
+        let had_direct_commands=!direct_commands.is_empty();
         for command in direct_commands {
             app.handle_command(command).await?;
         }
@@ -401,6 +403,14 @@ pub async fn run(mut app: App) -> Result<()> {
             text_input_active = false;
         }
 
+        let cache_key=match &app.state{
+            AppState::Streaming{peer,session_start,..} if peer.video_frame().is_some() && !app.show_controls_hint && !app.show_controls_modal && !app.keyboard_open && !app.confirm_exit && !app.toolbar_expanded =>Some((*session_start,app.show_stream_stats,app.mouse_trackpad_enabled)),
+            _=>None
+        };
+        let reuse=!had_direct_commands && egui_events.is_empty() && cache_key.is_some_and(|(session,stats,mouse)|overlay_cache.is_some_and(|(at,s,k,m)|s==session&&k==stats&&m==mouse&&at.elapsed()<Duration::from_millis(250)));
+        let (textures_delta,prepare_stats,build_ui_elapsed,tessellate_elapsed)=if reuse{
+            (egui::TexturesDelta::default(),egui_painter::PaintStats::default(),Duration::ZERO,Duration::ZERO)
+        }else{
         let raw_input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -447,6 +457,10 @@ pub async fn run(mut app: App) -> Result<()> {
         let clipped_primitives =
             egui_ctx.tessellate(full_output.shapes, full_output.pixels_per_point);
         let tessellate_elapsed = tessellate_started_at.elapsed();
+        let prepare_stats=surface.prepare_egui(full_output.pixels_per_point,&clipped_primitives,&full_output.textures_delta);
+        overlay_cache=if full_output.textures_delta.free.is_empty(){cache_key.map(|(s,k,m)|(Instant::now(),s,k,m))}else{None};
+        (full_output.textures_delta,prepare_stats,build_ui_elapsed,tessellate_elapsed)
+        };
 
         // Late latch: select immediately before drawing, not before UI work.
         let streaming_peer = match &app.state {
@@ -476,18 +490,16 @@ pub async fn run(mut app: App) -> Result<()> {
                 surface.claim_pending()?;
             }
         }
-        surface.draw_scene(latest_video.is_some())?;
-        let paint_stats = surface.paint_egui(
-            full_output.pixels_per_point,
-            &clipped_primitives,
-            &full_output.textures_delta,
-        )?;
-        last_present = Instant::now();
-        frame_stats.record(tick_elapsed, build_ui_elapsed, tessellate_elapsed, paint_stats);
+        if !reuse || !live_video || surface.has_selected_video(){
+            surface.draw_scene(latest_video.is_some())?;
+            let paint_stats=surface.paint_prepared(&textures_delta,prepare_stats)?;
+            last_present=Instant::now();
+            frame_stats.record(tick_elapsed,build_ui_elapsed,tessellate_elapsed,paint_stats);
+        }
         if live_video {
             // At most one B429 direct wake with an already consumed overlay.
             let fast_deadline = last_present + TARGET_FRAME_TIME;
-            if full_output.textures_delta.set.is_empty() && full_output.textures_delta.free.is_empty()
+            if reuse && textures_delta.set.is_empty() && textures_delta.free.is_empty()
                 && let Some(output) = &wake_output
                 && Instant::now() < fast_deadline {
                 let earliest = last_present + Duration::from_millis(8);
@@ -497,7 +509,7 @@ pub async fn run(mut app: App) -> Result<()> {
                         surface.claim_pending()?;
                         if surface.has_selected_video() {
                             surface.draw_scene(true)?;
-                            let fast = surface.paint_egui(full_output.pixels_per_point, &clipped_primitives, &egui::TexturesDelta::default())?;
+                            let fast = surface.paint_prepared(&egui::TexturesDelta::default(),egui_painter::PaintStats::default())?;
                             last_present = Instant::now();
                             output.direct_wakes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             frame_stats.record(Duration::ZERO, Duration::ZERO, Duration::ZERO, fast);
