@@ -1,0 +1,74 @@
+name: One-time Actions cleanup 2026-12-07
+on:
+  push:
+    branches: ['maintenance/actions-cleanup-20261207']
+    paths: ['.github/workflows/actions-cleanup-20261207.yml']
+permissions:
+  actions: write
+  contents: read
+concurrency:
+  group: one-time-actions-cleanup-20261207
+  cancel-in-progress: false
+jobs:
+  cleanup:
+    if: github.repository == 'joaopedr00000/OpenNOW-vita' && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Remove obsolete completed runs without touching releases or test artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess, time
+          from datetime import datetime, timezone
+          repo=os.environ['GITHUB_REPOSITORY']
+          cutoff=datetime(2026,12,6,18,35,tzinfo=timezone.utc)
+          own_run=int(os.environ['GITHUB_RUN_ID'])
+          def api(path,*args):
+              return subprocess.check_output(['gh','api',path,*args],text=True)
+          def pages(path,key=None):
+              data=json.loads(api(path,'--paginate','--slurp'))
+              return [item for page in data for item in (page[key] if key else page)]
+          root=f'repos/{repo}'
+          runs=pages(root+'/actions/runs?per_page=100','workflow_runs')
+          tags={x['commit']['sha'] for x in pages(root+'/tags?per_page=100')}
+          artifacts=pages(root+'/actions/artifacts?per_page=100','artifacts')
+          active_artifact_runs={a['workflow_run']['id'] for a in artifacts if not a.get('expired',True) and a.get('workflow_run')}
+          runs.sort(key=lambda x:x['created_at'],reverse=True)
+          keep={own_run}|{x['id'] for x in runs[:5]}|active_artifact_runs
+          seen=set()
+          for x in runs:
+              if x['status']=='completed' and x['conclusion']=='success':
+                  key=x['workflow_id']
+                  if key not in seen:
+                      keep.add(x['id']);seen.add(key)
+          def eligible(x):
+              label=(x.get('name','')+' '+(x.get('head_branch') or '')).lower()
+              return (x['status']=='completed' and x['id'] not in keep
+                      and x['head_sha'] not in tags
+                      and datetime.fromisoformat(x['created_at'].replace('Z','+00:00'))<cutoff
+                      and datetime.fromisoformat(x['updated_at'].replace('Z','+00:00'))<cutoff
+                      and not any(s in label for s in ('publish','release/','release-','official release','deploy')))
+          candidates=[x for x in runs if eligible(x)]
+          removed=skipped=failed=0
+          print(f'Initial runs: {len(runs)}; reviewed candidates: {len(candidates)}',flush=True)
+          for old in candidates:
+              i=old['id']; endpoint=f'{root}/actions/runs/{i}'
+              try:
+                  current=json.loads(api(endpoint))
+                  if not eligible(current) or any(current[k]!=old[k] for k in ('head_sha','run_attempt','conclusion','updated_at')):
+                      skipped+=1;continue
+                  current_artifacts=pages(endpoint+'/artifacts?per_page=100','artifacts')
+                  if any(not a.get('expired',True) for a in current_artifacts):
+                      skipped+=1;continue
+                  api(endpoint,'-X','DELETE','--silent')
+                  removed+=1;print(f'Deleted {i}',flush=True)
+                  time.sleep(0.7)
+              except Exception as e:
+                  failed+=1;print(f'Could not delete {i}: {e}',flush=True)
+          summary=f'Initial: {len(runs)}\nCandidates: {len(candidates)}\nRemoved: {removed}\nSkipped: {skipped}\nFailed: {failed}\n'
+          print(summary,flush=True)
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:f.write(summary)
+          raise SystemExit(bool(failed))
+          PY
