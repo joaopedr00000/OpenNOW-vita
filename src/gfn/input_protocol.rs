@@ -253,7 +253,8 @@ impl InputEncoder {
         INPUT_HEARTBEAT.to_le_bytes().to_vec()
     }
 
-    pub fn encode_gamepad_state(&self, bitmap: u16, input: GamepadInput) -> Vec<u8> {
+    // Same complete 38-byte payload for both transport wrappers.
+    fn gamepad_payload(bitmap: u16, input: GamepadInput) -> Vec<u8> {
         let mut payload = Vec::with_capacity(38);
         payload.extend_from_slice(&INPUT_GAMEPAD.to_le_bytes());
         payload.extend_from_slice(&GAMEPAD_PAYLOAD_SIZE.to_le_bytes());
@@ -272,42 +273,29 @@ impl InputEncoder {
         payload.extend_from_slice(&GAMEPAD_RESERVED_MARKER.to_le_bytes());
         payload.extend_from_slice(&0u16.to_le_bytes());
         payload.extend_from_slice(&input.timestamp_us.to_le_bytes());
-        self.wrap_legacy_input(input.timestamp_us, &payload)
+        payload
     }
 
-    // partial reliable gamepad frame, 54 bytes total, format copied byte for byte from
-    // OpenNOW-Switch: [0x23][u64 BE ts][0x26][u8 ctrl_id][u16 BE seq][0x21][u16 BE len=26][26b payload]
-    pub fn encode_gamepad_state_partially_reliable(
-        &self,
-        bitmap: u16,
-        input: GamepadInput,
-        sequence: u16,
-    ) -> Vec<u8> {
-        let mut inner_payload = Vec::with_capacity(26);
-        inner_payload.extend_from_slice(&(input.controller_id as u16).to_le_bytes());
-        inner_payload.extend_from_slice(&bitmap.to_le_bytes());
-        inner_payload.extend_from_slice(&GAMEPAD_INNER_SIZE.to_le_bytes());
-        inner_payload.extend_from_slice(&input.buttons.to_le_bytes());
-        inner_payload.extend_from_slice(
-            &(input.left_trigger as u16 | ((input.right_trigger as u16) << 8)).to_le_bytes(),
-        );
-        inner_payload.extend_from_slice(&input.left_stick_x.to_le_bytes());
-        inner_payload.extend_from_slice(&input.left_stick_y.to_le_bytes());
-        inner_payload.extend_from_slice(&input.right_stick_x.to_le_bytes());
-        inner_payload.extend_from_slice(&input.right_stick_y.to_le_bytes());
-        inner_payload.extend_from_slice(&0u16.to_le_bytes());
-        inner_payload.extend_from_slice(&GAMEPAD_RESERVED_MARKER.to_le_bytes());
-        inner_payload.extend_from_slice(&0u16.to_le_bytes());
+    pub fn encode_gamepad_state(&self, bitmap:u16,input:GamepadInput)->Vec<u8>{
+        self.wrap_legacy_input(input.timestamp_us,&Self::gamepad_payload(bitmap,input))
+    }
 
-        let mut bytes = Vec::with_capacity(54);
-        bytes.push(WRAPPER_VERSION_MARKER); // 0x23
-        bytes.extend_from_slice(&input.timestamp_us.to_be_bytes()); // 8 bytes BE
-        bytes.push(WRAPPER_PARTIAL_GAMEPAD); // 0x26
-        bytes.push(input.controller_id); // 1 byte controller_id
-        bytes.extend_from_slice(&sequence.to_be_bytes()); // 2 bytes BE sequence
-        bytes.push(WRAPPER_LEGACY_INPUT); // 0x21
-        bytes.extend_from_slice(&(inner_payload.len() as u16).to_be_bytes()); // 2 bytes BE len (26)
-        bytes.extend_from_slice(&inner_payload); // 26 bytes payload
+    // Reference: OpenCloudGaming/OpenNOW-Switch input.cpp at 730704d7ad80d15a6ca6020121be5313559de87e.
+    // v3: 16-byte wrapper + complete 38-byte gamepad payload (54 bytes total).
+    pub fn encode_gamepad_state_partially_reliable(
+        &self, bitmap:u16,input:GamepadInput,sequence:u16,
+    )->Vec<u8>{
+        let payload=Self::gamepad_payload(bitmap,input);
+        if self.protocol_version<3{return payload;}
+        let mut bytes=Vec::with_capacity(16+payload.len());
+        bytes.push(WRAPPER_VERSION_MARKER);
+        bytes.extend_from_slice(&input.timestamp_us.to_be_bytes());
+        bytes.push(WRAPPER_PARTIAL_GAMEPAD);
+        bytes.push(input.controller_id);
+        bytes.extend_from_slice(&sequence.to_be_bytes());
+        bytes.push(WRAPPER_LEGACY_INPUT);
+        bytes.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        bytes.extend_from_slice(&payload);
         bytes
     }
 
@@ -577,6 +565,27 @@ mod tests {
         assert_eq!(payload[10], 0); // controller_id
         assert_eq!(&payload[11..13], &42u16.to_be_bytes()); // sequence
         assert_eq!(payload[13], WRAPPER_LEGACY_INPUT); // 0x21
-        assert_eq!(&payload[14..16], &26u16.to_be_bytes()); // inner len 26
+        assert_eq!(&payload[14..16], &38u16.to_be_bytes()); // complete payload
+        assert_eq!(&payload[16..20], &12u32.to_le_bytes());
+        assert_eq!(&payload[20..22], &26u16.to_le_bytes());
+        assert_eq!(&payload[46..54], &input.timestamp_us.to_le_bytes());
+        assert_eq!(&payload[16..], &encoder.encode_gamepad_state(GAMEPAD_BITMAP_PRIMARY,input)[12..]);
+    }
+}
+
+#[cfg(test)]
+mod gv12_reference_tests {
+    use super::*;
+    #[test]
+    fn switch_reference_vector() {
+        let mut encoder=InputEncoder::default();encoder.set_protocol_version(3);
+        let input=GamepadInput{controller_id:2,buttons:0x1234,left_trigger:0x56,right_trigger:0x78,left_stick_x:1,left_stick_y:-2,right_stick_x:3,right_stick_y:-4,timestamp_us:0x0102030405060708};
+        let expected:[u8;54]=[
+          0x23,1,2,3,4,5,6,7,8,0x26,2,0,1,0x21,0,38,
+          12,0,0,0,26,0,2,0,0x0f,0x0f,20,0,0x34,0x12,0x56,0x78,
+          1,0,0xfe,0xff,3,0,0xfc,0xff,0,0,85,0,0,0,8,7,6,5,4,3,2,1];
+        assert_eq!(encoder.encode_gamepad_state_partially_reliable(0x0f0f,input,1),expected);
+        encoder.set_protocol_version(2);
+        assert_eq!(encoder.encode_gamepad_state_partially_reliable(0x0f0f,input,1),expected[16..]);
     }
 }

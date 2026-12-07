@@ -150,7 +150,10 @@ impl VitaSurface {
             };
             Ok([create_one()?, create_one()?, create_one()?])
         };
-        let force_rgb565 = !force_iyuv && std::path::Path::new("ux0:/data/opennow/rgb565-video").exists();
+        // B437 stable RGB565 baseline. Keep direct NV12 available as an A/B test.
+        let prefer_nv12=std::path::Path::new("ux0:/data/opennow/gv12-nv12").exists();
+        let force_rgb565 = !force_iyuv && (!prefer_nv12 || std::path::Path::new("ux0:/data/opennow/rgb565-video").exists());
+        crate::log_stream!("GV12 image_profile={} force_iyuv={force_iyuv}",if force_rgb565{"stable_bgr565"}else{"legacy_format_selection"});
         let want_32_bit = !force_rgb565 && crate::gfn::stream_prefs::color_depth()
             == crate::gfn::stream_prefs::ColorDepth::ThirtyTwoBit;
         // NV12 first: the decoder skips RGB conversion and the GPU does colour + scaling

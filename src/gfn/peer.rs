@@ -496,7 +496,12 @@ async fn run_peer(
         }
     };
     let mut partial_input_ready = false;
-    let mut _partial_sequence: u16 = 0;
+    let mut partial_sequence: u16 = 0;
+    let force_reliable=std::path::Path::new("ux0:/data/opennow/gv12-reliable-input").exists();
+    let mut last_route_partial:Option<bool>=None;
+    let mut partial_sent=0u64;
+    let mut reliable_sent=0u64;
+    let mut partial_errors=0u64;
 
     let mut control_channel_id: Option<rtc::data_channel::RTCDataChannelId> = None;
 
@@ -1075,6 +1080,7 @@ async fn run_peer(
                     log_stream!("GV09 split_submit_n={} split_submit_us={} split_get_n={} split_get_us={} internal_adaptive_drain=true",m.gv09_internal_submit_n.load(Ordering::Relaxed),m.gv09_internal_submit_us.load(Ordering::Relaxed),m.gv09_internal_get_n.load(Ordering::Relaxed),m.gv09_internal_get_us.load(Ordering::Relaxed));
                     log_stream!("GV10 internal_drain_calls={} hits={} empty={} faults={} target_busy={}",m.gv10_drain_calls.load(Ordering::Relaxed),m.gv10_drain_hits.load(Ordering::Relaxed),m.gv10_drain_empty.load(Ordering::Relaxed),m.gv10_drain_faults.load(Ordering::Relaxed),m.gv10_drain_target_busy.load(Ordering::Relaxed));
                     log_stream!("GV11 input_to_next_dtls_proxy={} duplicate_skips={input_duplicates} priority_breaks={input_priority_breaks} proxy_expired={input_udp_expired} udp_send_errors={udp_send_errors} protocol={} partial_ready={} partial_mask={:#x} partial_lifetime_ms={}",lab_input_next_dtls.take(),input_encoder.protocol_version(),partial_input_ready,ri_caps.partial_reliable_gamepad_mask,ri_caps.partial_reliable_threshold_ms);
+                    log_stream!("GV12 gamepad_partial_sent={partial_sent} reliable_sent={reliable_sent} partial_errors={partial_errors} route={:?} force_reliable={force_reliable}",last_route_partial);
                     input_duplicates=0;input_priority_breaks=0;input_udp_expired=0;udp_send_errors=0;
                     log_stream!("GV03 presented_total={presented} repeated_total={repeated} interval={} video_payload_kbps={video_kbps:.0}",video_output.lab_present_interval.take());
                     log_stream!("GV02 {}", crate::streaming::audio::stats_line());
@@ -1285,7 +1291,15 @@ async fn run_peer(
                 }
             }
         }
-        if input_ready && let Some(id)=input_channel_id {
+        // Use one route per complete controller snapshot, like OpenNOW-Switch.
+        // No mixing digital and analog reports across unordered/ordered channels.
+        let use_partial=!force_reliable && partial_input_ready && input_encoder.protocol_version()>=3 && (ri_caps.partial_reliable_gamepad_mask & u32::from(GAMEPAD_BITMAP_PRIMARY))!=0;
+        let selected_id=if use_partial{partial_input_channel_id}else{input_channel_id};
+        if input_ready && let Some(id)=selected_id {
+            if last_route_partial!=Some(use_partial){
+                last_gamepad_sent=None;last_route_partial=Some(use_partial);
+                log_stream!("GV12 gamepad_route={} protocol={} lifetime_ms={}",if use_partial{"partial"}else{"reliable"},input_encoder.protocol_version(),ri_caps.partial_reliable_threshold_ms);
+            }
             for (mut input,queued_at) in gamepad_batch.drain(..){
                 // Do not queue identical full-state snapshots faster than the
                 // nominal 60Hz refresh. All changed states (including release)
@@ -1297,13 +1311,17 @@ async fn run_peer(
                 }
                 let state=input;
                 input.timestamp_us=session_clock.elapsed().as_micros() as u64;
-                let packet=input_encoder.encode_gamepad_state(GAMEPAD_BITMAP_PRIMARY,input);
+                let packet=if use_partial{
+                    let packet=input_encoder.encode_gamepad_state_partially_reliable(GAMEPAD_BITMAP_PRIMARY,input,partial_sequence);
+                    partial_sequence=partial_sequence.wrapping_add(1);packet
+                }else{input_encoder.encode_gamepad_state(GAMEPAD_BITMAP_PRIMARY,input)};
                 if let Some(mut channel)=pc.data_channel(id){
                     if channel.send(BytesMut::from(&packet[..])).is_ok(){
+                        if use_partial{partial_sent+=1;}else{reliable_sent+=1;}
                         last_gamepad_sent=Some((state,now));
                         lab_input.record(queued_at.elapsed());
                         if pending_input_udp.is_none(){pending_input_udp=Some(queued_at);}
-                    }else{lab_input_send_errors+=1;}
+                    }else{lab_input_send_errors+=1;if use_partial{partial_errors+=1;}}
                 }
             }
         }
