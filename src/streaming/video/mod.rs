@@ -55,6 +55,7 @@ pub struct VideoTextureTarget {
 struct DirectVideoOutputState {
     targets: Option<[VideoTextureTarget; VIDEO_TEXTURE_COUNT]>,
     displayed: Option<usize>,
+    previous_displayed: Option<usize>,
     /// Decoded and waiting to be shown. Newest-wins rather than a queue: an undisplayed frame that
     /// has already been superseded is worth less than the latency a queue would add.
     pending: Option<(usize, u64)>,
@@ -72,6 +73,7 @@ impl DirectVideoOutputState {
     fn free_slot(&self) -> Option<usize> {
         (0..VIDEO_TEXTURE_COUNT).find(|index| {
             self.displayed != Some(*index)
+                && self.previous_displayed != Some(*index)
                 && self.pending.map(|(slot, _)| slot) != Some(*index)
                 && self.writing != Some(*index)
         })
@@ -109,6 +111,7 @@ impl DirectVideoOutput {
             state: Mutex::new(DirectVideoOutputState {
                 targets: None,
                 displayed: None,
+                previous_displayed: None,
                 pending: None,
                 pending_published_at: None,
                 pending_au_at: None,
@@ -173,6 +176,7 @@ impl DirectVideoOutput {
             state.targets = Some(targets);
             state.retiring = false;
             state.displayed = None;
+            state.previous_displayed = None;
             state.pending = None;
             state.pending_published_at = None;
             state.pending_au_at = None;
@@ -187,6 +191,7 @@ impl DirectVideoOutput {
             state.targets = None;
             state.retiring = false;
             state.displayed = None;
+            state.previous_displayed = None;
             state.pending = None;
             state.pending_published_at = None;
             state.pending_au_at = None;
@@ -200,15 +205,24 @@ impl DirectVideoOutput {
         // Do not stall the render thread behind a hardware picture retrieval.
         let mut state = self.state.try_lock().ok()?;
         if state.retiring || state.targets.is_none() { return None; }
+        if state.previous_displayed.is_some(){return None;}
         let (index, generation) = state.pending?;
         let published_at = state.pending_published_at.take()?;
         let au_at = state.pending_au_at.take();
+        state.previous_displayed = state.displayed;
         state.displayed = Some(index);
         state.pending = None;
         drop(state);
         self.lab_select.record(published_at.elapsed());
         self.frame_displayed.notify_one();
         Some((index, generation, published_at, au_at))
+    }
+
+    /// Keep the previous texture reserved until SDL present returns. This is
+    /// a CPU-side lifetime guard, not proof of GPU scanout completion.
+    pub fn finish_present(&self){
+        if let Ok(mut s)=self.state.lock(){s.previous_displayed=None;}
+        self.frame_displayed.notify_all();
     }
 
     pub fn has_pending(&self) -> bool {
@@ -287,6 +301,10 @@ pub struct VideoMetrics {
     pub public_recovery: AtomicU64,
     pub public_unknown_pts: AtomicU64,
     pub public_target_misses: AtomicU64,
+    pub gv08_feed_saved_us: AtomicU64,
+    pub gv08_feed_accelerated: AtomicU64,
+    pub gv08_fast_pulls: AtomicU64,
+    pub gv08_fast_hits: AtomicU64,
     /// Access units accepted into the decode queue.
     pub submitted: AtomicU64,
     /// Access units rejected because the queue was already full - i.e.

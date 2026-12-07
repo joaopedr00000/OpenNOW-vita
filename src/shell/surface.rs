@@ -301,6 +301,7 @@ impl VitaSurface {
         let present_secs = present_started_at.elapsed().as_secs_f64();
         if let Some((published_at, au_at)) = self.selected_timing.take()
             && let Some(output) = &self.direct_video_output {
+            output.finish_present();
             let now = std::time::Instant::now();
             output.presented_unique.fetch_add(1, Ordering::Relaxed);
             if let Some(previous) = self.last_unique_present.replace(now) { output.lab_present_interval.record(now.saturating_duration_since(previous)); }

@@ -8,6 +8,7 @@ pub(super) struct Scheduler {
     pending:VecDeque<(u64,Instant,Instant,u64)>,
     seq:u64,last_pts:u64,last_output:u64,last_submit:Option<Instant>,
     generation:Option<u64>,ever_output:bool,pull_disabled:bool,probe:timing::PullProbe,
+    fast_pull:timing::FastPull,
 }
 impl Scheduler {
     pub(super) fn reset(&mut self) {let disabled=self.pull_disabled;*self=Self::default();self.pull_disabled=disabled;}
@@ -31,9 +32,16 @@ impl Scheduler {
         let age=au.enqueued_at.elapsed().as_micros() as u64;
         let base=timing::recovery_floor_us(period,self.seq,queue.len(),age);
         let floor30=timing::b426_recovery_30_floor(base,period,self.seq,queue.len(),age,au.clean_idr);
-        let floor=timing::b429_recovery_60_floor(floor30,period,self.seq,queue.len(),age,au.clean_idr);
+        let old_floor=timing::b429_recovery_60_floor(floor30,period,self.seq,queue.len(),age,au.clean_idr);
+        let floor=timing::gv08_floor(old_floor,period,self.seq,queue.len(),age,au.clean_idr);
         if floor<base{m.public_recovery.fetch_add(1,Ordering::Relaxed);}
-        let wait=self.last_submit.map_or(0,|t|floor.saturating_sub(t.elapsed().as_micros() as u64));
+        let wait=self.last_submit.map_or(0,|t|{
+            let elapsed=t.elapsed().as_micros() as u64;
+            let previous=old_floor.saturating_sub(elapsed);
+            let wait=timing::gv08_feed_wait(floor,period,self.seq,elapsed,age,au.clean_idr);
+            if wait<previous {m.gv08_feed_saved_us.fetch_add(previous-wait,Ordering::Relaxed);m.gv08_feed_accelerated.fetch_add(1,Ordering::Relaxed);}
+            wait
+        });
         if wait>0 {std::thread::sleep(Duration::from_micros(wait));m.public_paced_us.fetch_add(wait,Ordering::Relaxed);}
         if generation.load(Ordering::Acquire)!=current{return;}
         let t0=Instant::now();
@@ -66,18 +74,21 @@ impl Scheduler {
         }
         if self.pull_disabled || !self.ever_output || m.au_normalization_disabled.load(Ordering::Relaxed) {return;}
         let age=||au.enqueued_at.elapsed().as_micros() as u64;
-        let Some((delay,probe))=self.probe.delay(self.seq,self.pending.len(),period,au.source_period,age()) else{return;};
-        if !timing::pull_budget(period,age(),queue.len(),delay){m.public_pull_skipped.fetch_add(1,Ordering::Relaxed);return;}
+        let fast=self.fast_pull.candidate(self.seq,self.pending.len(),period,au.source_period);
+        let (delay,probe)=if fast{(1000,false)}else if let Some(plan)=self.probe.delay(self.seq,self.pending.len(),period,au.source_period,age()){plan}else{return;};
+        let budget=|age,queued,delay|if fast{timing::gv08_fast_budget(period,age,queued,delay)}else{timing::pull_budget(period,age,queued,delay)};
+        if !budget(age(),queue.len(),delay){m.public_pull_skipped.fetch_add(1,Ordering::Relaxed);return;}
         let wait_start=Instant::now();
         loop{
             let left=delay.saturating_sub(wait_start.elapsed().as_micros() as u64);if left==0{break;}
-            if generation.load(Ordering::Acquire)!=current || !timing::pull_budget(period,age(),queue.len(),left){m.public_pull_skipped.fetch_add(1,Ordering::Relaxed);return;}
+            if generation.load(Ordering::Acquire)!=current || !budget(age(),queue.len(),left){m.public_pull_skipped.fetch_add(1,Ordering::Relaxed);return;}
             std::thread::sleep(Duration::from_micros(left.min(2000)));
         }
-        if generation.load(Ordering::Acquire)!=current || !timing::pull_budget(period,age(),queue.len(),0) || (probe && output.has_pending()){m.public_pull_skipped.fetch_add(1,Ordering::Relaxed);return;}
+        if generation.load(Ordering::Acquire)!=current || !budget(age(),queue.len(),0) || ((probe||fast) && output.has_pending()){m.public_pull_skipped.fetch_add(1,Ordering::Relaxed);return;}
         let Some(target)=output.try_lock_decode_target()else{m.public_pull_skipped.fetch_add(1,Ordering::Relaxed);return;};
         if !queue.is_empty()||generation.load(Ordering::Acquire)!=current{return;}
         m.public_pulls.fetch_add(1,Ordering::Relaxed);
+        if fast{m.gv08_fast_pulls.fetch_add(1,Ordering::Relaxed);}
         let start=Instant::now();
         let result=catch_unwind(AssertUnwindSafe(||decoder.as_mut().unwrap().public_picture(None,target.target(),target.format(),self.last_pts)));
         let elapsed=start.elapsed();m.lab_picture.record(elapsed);
@@ -87,10 +98,11 @@ impl Scheduler {
                 let matched=self.pending.iter().find(|x|x.0==id).map(|x|x.1.elapsed().as_micros() as u64);
                 if id<=self.last_output || matched.is_none(){m.public_pull_faults.fetch_add(1,Ordering::Relaxed);self.pull_disabled=true;return;}
                 if probe{self.probe.observe(self.seq,delay,matched,elapsed.as_micros() as u64,wait_start.elapsed().as_micros() as u64);}
+                if fast{self.fast_pull.observe(self.seq,true,elapsed.as_micros() as u64);m.gv08_fast_hits.fetch_add(1,Ordering::Relaxed);}
                 m.public_pull_hits.fetch_add(1,Ordering::Relaxed);m.lab_picture_ready.record(elapsed);
                 self.publish(id,target,latest,frame_id,m,generation,current);
             },
-            Ok(Ok(None))=>{if probe{self.probe.observe(self.seq,delay,None,elapsed.as_micros() as u64,wait_start.elapsed().as_micros() as u64);}},
+            Ok(Ok(None))=>{if fast{self.fast_pull.observe(self.seq,false,elapsed.as_micros() as u64);}if probe{self.probe.observe(self.seq,delay,None,elapsed.as_micros() as u64,wait_start.elapsed().as_micros() as u64);}},
             Ok(Err(e))=>{self.pull_disabled=true;m.public_pull_faults.fetch_add(1,Ordering::Relaxed);crate::log_stream!("GV07 pulls disabled: {e:#}");},
             Err(_)=>{drop(target);self.pull_disabled=true;m.public_pull_faults.fetch_add(1,Ordering::Relaxed);self.fault(decoder,m,"pull panic");}
         }

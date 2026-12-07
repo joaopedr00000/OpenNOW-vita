@@ -415,3 +415,62 @@ pub(crate) fn b429_recovery_60_floor(base:u64,period:u64,seq:u64,queued:usize,ag
   for p in [0,8333,16666,16668,20000,33333,66667]{assert_eq!(b429_recovery_60_floor(29999,p,100,4,100000,false),29999);}
  }
 }
+
+// GV08: public 60fps tuning on top of B429. Keep its warmup, IDR and 30fps
+// rules. Never discard compressed AUs to reduce latency.
+pub(crate) fn gv08_floor(base:u64,period:u64,seq:u64,queued:usize,age:u64,idr:bool)->u64 {
+    if period!=16_667 || seq<16 || idr {return base;}
+    if queued>=1 || age>=8_000 {base.min(10_000)}
+    else if age>=3_000 {base.min(12_000)}
+    else {base}
+}
+pub(crate) fn gv08_feed_wait(floor:u64,period:u64,seq:u64,elapsed:u64,age:u64,idr:bool)->u64 {
+    let wait=floor.saturating_sub(elapsed);
+    if period!=16_667 || seq<16 || idr {return wait;}
+    // Cap extra dwell while retaining the B429 10ms recovery minimum.
+    wait.min(4_000u64.saturating_sub(age).max(10_000u64.saturating_sub(elapsed)))
+}
+#[derive(Default)]
+pub(crate) struct FastPull {next:u64,misses:u8}
+impl FastPull {
+    pub fn candidate(&self,seq:u64,pending:usize,period:u64,raw:Option<u64>)->bool {
+        period==16_667 && raw.is_some_and(|p|(13_000..=20_000).contains(&p))
+            && seq>=32 && pending==2 && seq>=self.next
+    }
+    pub fn observe(&mut self,seq:u64,hit:bool,call_us:u64) {
+        if call_us>5_000 {self.misses=5;self.next=seq.saturating_add(64);}
+        else if hit {self.misses=0;self.next=seq.saturating_add(1);}
+        else {self.misses=self.misses.saturating_add(1);self.next=seq.saturating_add(2u64<<self.misses.saturating_sub(1).min(4));}
+    }
+}
+pub(crate) fn gv08_fast_budget(period:u64,age:u64,queued:usize,delay:u64)->bool {
+    period==16_667 && queued==0 && period.saturating_sub(age)>=5_000u64.saturating_add(delay)
+}
+#[cfg(test)] mod gv08_tests {
+    use super::*;
+    #[test] fn pacing_only_warm_fast_non_idr() {
+        assert_eq!(gv08_floor(15000,16667,16,0,3000,false),12000);
+        assert_eq!(gv08_floor(15000,16667,16,1,0,false),10000);
+        assert_eq!(gv08_floor(15000,16667,15,8,40000,false),15000);
+        assert_eq!(gv08_floor(15000,16667,100,8,40000,true),15000);
+        assert_eq!(gv08_floor(29999,33333,100,8,40000,false),29999);
+        assert_eq!(gv08_feed_wait(15000,16667,32,11000,3500,false),500);
+        assert_eq!(gv08_feed_wait(15000,16667,32,5000,3500,false),5000);
+        assert_eq!(gv08_feed_wait(15000,16667,15,11000,3500,false),4000);
+    }
+    #[test] fn fast_pull_bounds_and_backoff() {
+        let mut p=FastPull::default();
+        assert!(!p.candidate(31,2,16667,Some(16667)));
+        assert!(p.candidate(32,2,16667,Some(16667)));
+        assert!(!p.candidate(32,1,16667,Some(16667)));
+        assert!(!p.candidate(32,2,16667,Some(33333)));
+        assert!(!p.candidate(32,2,33333,Some(33333)));
+        assert!(gv08_fast_budget(16667,10000,0,1000));
+        assert!(!gv08_fast_budget(16667,11000,0,1000));
+        assert!(!gv08_fast_budget(16667,0,1,0));
+        p.observe(32,false,1500);assert!(!p.candidate(33,2,16667,Some(16667)));
+        assert!(p.candidate(34,2,16667,Some(16667)));
+        p.observe(34,true,1500);assert!(p.candidate(35,2,16667,Some(16667)));
+        p.observe(35,true,5001);assert!(!p.candidate(98,2,16667,Some(16667)));assert!(p.candidate(99,2,16667,Some(16667)));
+    }
+}
