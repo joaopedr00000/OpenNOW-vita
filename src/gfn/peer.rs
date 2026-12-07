@@ -621,10 +621,17 @@ async fn run_peer(
     let lab_input = crate::streaming::video::lab::LabTiming::default();
     let mut lab_input_coalesced = 0u64;
     let mut lab_input_send_errors = 0u64;
+    let lab_input_next_dtls=crate::streaming::video::lab::LabTiming::default();
+    let mut pending_input_udp:Option<Instant>=None;
+    let mut input_udp_expired=0u64;
+    let mut input_priority_breaks=0u64;
+    let mut input_duplicates=0u64;
+    let mut udp_send_errors=0u64;
+    let mut last_gamepad_sent:Option<(GamepadInput,Instant)>=None;
     let mut lab_last_at = Instant::now();
     let mut lab_drain_caps = 0u64;
     let mut lab_started = false;
-    log_stream!("GV03 frame-ready pacing; UDP drain 32/2ms; no extra decoder polling");
+    log_stream!("GV11 input priority; UDP drain 16/1ms; reliable gamepad; duplicate refresh 16ms; decoder unchanged");
     fn classify(first_byte: Option<&u8>) -> usize {
         match first_byte {
             Some(0..=3) => 0,
@@ -638,6 +645,7 @@ async fn run_peer(
     let mut heartbeat_interval = tokio::time::interval(Duration::from_secs(2));
     heartbeat_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut pending_commands: Vec<PeerCommand> = Vec::new();
+    let mut gamepad_batch:Vec<(GamepadInput,Instant)>=Vec::with_capacity(8);
     let mut mouse_events = Vec::new();
     let mut key_events: Vec<(KeyStroke, bool)> = Vec::new();
     let mut ingress = BytesMut::with_capacity(2048);
@@ -678,13 +686,22 @@ async fn run_peer(
     };
 
     loop {
+        if pending_input_udp.is_some_and(|at|at.elapsed()>Duration::from_millis(250)){pending_input_udp=None;input_udp_expired+=1;}
         while let Some(msg) = pc.poll_write() {
             match classify(msg.message.first()) {
                 0 => out_stun += 1,
                 1 => out_dtls += 1,
                 _ => out_media += 1,
             }
-            let _ = socket.send_to(&msg.message, msg.transport.peer_addr).await;
+            let is_dtls_app=msg.message.first()==Some(&23);
+            match socket.send_to(&msg.message,msg.transport.peer_addr).await {
+                Ok(n) if n==msg.message.len()=>{
+                    if is_dtls_app && let Some(at)=pending_input_udp.take(){
+                        if at.elapsed()<=Duration::from_millis(250){lab_input_next_dtls.record(at.elapsed());}else{input_udp_expired+=1;}
+                    }
+                },
+                _=>{udp_send_errors+=1;}
+            }
         }
 
         while let Some(event) = pc.poll_event() {
@@ -725,6 +742,7 @@ async fn run_peer(
                 RTCPeerConnectionEvent::OnDataChannel(RTCDataChannelEvent::OnOpen(channel_id)) => {
                     if Some(channel_id) == input_channel_id {
                         input_ready = true;
+                        last_gamepad_sent=None;
                         let _ = event_tx
                             .send(PeerEvent::Status("Canal de input abierto".to_owned()));
                     } else if Some(channel_id) == partial_input_channel_id {
@@ -1056,6 +1074,8 @@ async fn run_peer(
                     log_stream!("GV08 fast_pulls={} fast_hits={} feed_accelerated={} feed_saved_us={} previous_texture_held_until_present=true",m.gv08_fast_pulls.load(Ordering::Relaxed),m.gv08_fast_hits.load(Ordering::Relaxed),m.gv08_feed_accelerated.load(Ordering::Relaxed),m.gv08_feed_saved_us.load(Ordering::Relaxed));
                     log_stream!("GV09 split_submit_n={} split_submit_us={} split_get_n={} split_get_us={} internal_adaptive_drain=true",m.gv09_internal_submit_n.load(Ordering::Relaxed),m.gv09_internal_submit_us.load(Ordering::Relaxed),m.gv09_internal_get_n.load(Ordering::Relaxed),m.gv09_internal_get_us.load(Ordering::Relaxed));
                     log_stream!("GV10 internal_drain_calls={} hits={} empty={} faults={} target_busy={}",m.gv10_drain_calls.load(Ordering::Relaxed),m.gv10_drain_hits.load(Ordering::Relaxed),m.gv10_drain_empty.load(Ordering::Relaxed),m.gv10_drain_faults.load(Ordering::Relaxed),m.gv10_drain_target_busy.load(Ordering::Relaxed));
+                    log_stream!("GV11 input_to_next_dtls_proxy={} duplicate_skips={input_duplicates} priority_breaks={input_priority_breaks} proxy_expired={input_udp_expired} udp_send_errors={udp_send_errors} protocol={} partial_ready={} partial_mask={:#x} partial_lifetime_ms={}",lab_input_next_dtls.take(),input_encoder.protocol_version(),partial_input_ready,ri_caps.partial_reliable_gamepad_mask,ri_caps.partial_reliable_threshold_ms);
+                    input_duplicates=0;input_priority_breaks=0;input_udp_expired=0;udp_send_errors=0;
                     log_stream!("GV03 presented_total={presented} repeated_total={repeated} interval={} video_payload_kbps={video_kbps:.0}",video_output.lab_present_interval.take());
                     log_stream!("GV02 {}", crate::streaming::audio::stats_line());
                     log_stream!("LAB01 window_ms={window_ms} au_queue={} submit={} get_picture={} picture_ready={} target_acquire={} publish_to_select={} input_enqueue_to_channel={} input_coalesced={} input_send_errors={}",
@@ -1166,12 +1186,13 @@ async fn run_peer(
                 },
                 message: ingress.split(),
             })?;
+            if !pending_commands.is_empty() || !command_rx.is_empty(){input_priority_breaks+=1;break;}
             if reorder_was_active || video_rtp.reorder_deadline_us().is_some() {
                 break;
             }
             // Return to command processing regularly under a burst of media packets.
             if video_output.lab_profile.load(Ordering::Relaxed) & crate::streaming::video::lab::DRAIN != 0
-                && (drained >= 32 || drain_now.elapsed() >= Duration::from_millis(2)) {
+                && (drained >= 16 || drain_now.elapsed() >= Duration::from_millis(1)) {
                 lab_drain_caps += 1;
                 break;
             }
@@ -1201,7 +1222,7 @@ async fn run_peer(
             pending_commands.push(command);
         }
 
-        let mut gamepad_batch:Vec<(GamepadInput,Instant)>=Vec::with_capacity(8);
+        gamepad_batch.clear();
         mouse_events.clear();
         key_events.clear();
         for command in pending_commands.drain(..) {
@@ -1266,9 +1287,24 @@ async fn run_peer(
         }
         if input_ready && let Some(id)=input_channel_id {
             for (mut input,queued_at) in gamepad_batch.drain(..){
+                // Do not queue identical full-state snapshots faster than the
+                // nominal 60Hz refresh. All changed states (including release)
+                // bypass the deduplication gate.
+                input.timestamp_us=0;
+                let now=Instant::now();
+                if last_gamepad_sent.is_some_and(|(old,at)|old==input && now.duration_since(at)<Duration::from_millis(16)){
+                    input_duplicates+=1;continue;
+                }
+                let state=input;
                 input.timestamp_us=session_clock.elapsed().as_micros() as u64;
                 let packet=input_encoder.encode_gamepad_state(GAMEPAD_BITMAP_PRIMARY,input);
-                if let Some(mut channel)=pc.data_channel(id){if channel.send(BytesMut::from(&packet[..])).is_ok(){lab_input.record(queued_at.elapsed());}else{lab_input_send_errors+=1;}}
+                if let Some(mut channel)=pc.data_channel(id){
+                    if channel.send(BytesMut::from(&packet[..])).is_ok(){
+                        last_gamepad_sent=Some((state,now));
+                        lab_input.record(queued_at.elapsed());
+                        if pending_input_udp.is_none(){pending_input_udp=Some(queued_at);}
+                    }else{lab_input_send_errors+=1;}
+                }
             }
         }
         // Mouse goes over the reliable channel, matching GFN's own clients: only gamepad state

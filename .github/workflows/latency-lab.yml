@@ -1,8 +1,8 @@
-name: OpenNOW GV10 0046
+name: OpenNOW GV11 0047
 
 on:
   push:
-    branches: ['test/gv10-internal-backlog']
+    branches: ['test/gv11-input-priority']
 
 permissions:
   contents: read
@@ -29,22 +29,22 @@ jobs:
           RUSTFLAGS: "-C target-feature=-neon"
         run: cargo vita build vpk --release
       - name: Prepare test artifact
-        run: cp target/armv7-sony-vita-newlibeabihf/release/opennow-vita.vpk OpenNOW-GV10-0046.vpk
+        run: cp target/armv7-sony-vita-newlibeabihf/release/opennow-vita.vpk OpenNOW-GV11-0047.vpk
       - name: Validate VPK identity
         run: |
-          unzip -t OpenNOW-GV10-0046.vpk
-          unzip -p OpenNOW-GV10-0046.vpk sce_sys/param.sfo | grep -aF '00.46' >/dev/null
-          unzip -p OpenNOW-GV10-0046.vpk gv10.txt | grep -F 'GV10-0046' >/dev/null
-          grep -aF 'GV10-0046' target/armv7-sony-vita-newlibeabihf/release/opennow-vita.elf >/dev/null
-          unzip -p OpenNOW-GV10-0046.vpk eboot.bin > /tmp/opt01-packaged-eboot.bin
+          unzip -t OpenNOW-GV11-0047.vpk
+          unzip -p OpenNOW-GV11-0047.vpk sce_sys/param.sfo | grep -aF '00.47' >/dev/null
+          unzip -p OpenNOW-GV11-0047.vpk gv11.txt | grep -F 'GV11-0047' >/dev/null
+          grep -aF 'GV11-0047' target/armv7-sony-vita-newlibeabihf/release/opennow-vita.elf >/dev/null
+          unzip -p OpenNOW-GV11-0047.vpk eboot.bin > /tmp/opt01-packaged-eboot.bin
           cmp /tmp/opt01-packaged-eboot.bin target/armv7-sony-vita-newlibeabihf/release/opennow-vita.self
           grep -aF 'GV06 requested_backend=' target/armv7-sony-vita-newlibeabihf/release/opennow-vita.elf >/dev/null
           grep -aF 'LABDEF decoder_backend=' target/armv7-sony-vita-newlibeabihf/release/opennow-vita.elf >/dev/null
           echo "VPK identity and decoder diagnostic strings verified"
-          sha256sum OpenNOW-GV10-0046.vpk
+          sha256sum OpenNOW-GV11-0047.vpk
       - uses: actions/upload-artifact@v4
         with:
-          name: OpenNOW-GV10-0046
-          path: OpenNOW-GV10-0046.vpk
+          name: OpenNOW-GV11-0047
+          path: OpenNOW-GV11-0047.vpk
           retention-days: 7
           if-no-files-found: error
