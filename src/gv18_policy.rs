@@ -28,3 +28,47 @@ pub fn stretch_stereo(input:&[i16],out:&mut[i16],pct:usize)->usize{
  #[test]fn rate_deadband(){assert_eq!(audio_rate(0,75,false),0);assert_eq!(audio_rate(50,75,true),1);assert_eq!(audio_rate(40,75,true),2);assert_eq!(audio_rate(75,75,true),0);assert_eq!(audio_rate(91,75,true),-1);assert_eq!(audio_rate(105,75,true),-2);}
  #[test]fn stereo(){let src:Vec<i16>=(0..480).flat_map(|x|[x,-x]).collect();let mut out=vec![0;1000];let n=stretch_stereo(&src,&mut out,2);assert_eq!(n,489);assert_eq!(&out[..2],&src[..2]);assert_eq!(&out[(n-1)*2..n*2],&src[958..]);assert!(out[..n*2].chunks_exact(2).all(|v|v[0]==-v[1]));}
 }
+
+// GV19: one reuse per unstable episode; resets/rebuilds cannot replenish it.
+#[derive(Default)]
+pub struct RecoveryBudget{active:bool,reused:bool,fresh:u8}
+impl RecoveryBudget{
+ pub fn begin(&mut self){self.active=true;self.fresh=0;}
+ pub fn active(&self)->bool{self.active}
+ pub fn allow_reuse(&mut self)->bool{
+  if !self.active || self.reused{return false;}
+  self.reused=true;true
+ }
+ pub fn bad_picture(&mut self){self.fresh=0;}
+ pub fn fresh_picture(&mut self)->bool{
+  if !self.active{return false;}
+  self.fresh=self.fresh.saturating_add(1);
+  if self.fresh<12{return false;}
+  *self=Self::default();true
+ }
+ pub fn retry_due(&self,elapsed_ms:u64,bad:bool)->bool{
+  self.active && (elapsed_ms>=1000 || (elapsed_ms>=350 && bad))
+ }
+}
+pub fn audio_defer(depth:u32,target:u32)->bool{depth>=target+20}
+pub fn audio_resume(target:u32,rebuffering:bool)->u32{
+ if rebuffering{target.saturating_sub(15).max(60)}else{target}
+}
+#[cfg(test)]mod gv19_tests{
+ use super::*;
+ #[test]fn reuse_budget_survives_failures(){
+  let mut b=RecoveryBudget::default();b.begin();assert!(b.allow_reuse());
+  for _ in 0..11{assert!(!b.fresh_picture());}
+  b.bad_picture();assert!(!b.fresh_picture());b.begin();assert!(!b.allow_reuse());
+  for _ in 0..11{assert!(!b.fresh_picture());}
+  assert!(b.fresh_picture());assert!(!b.active());
+  b.begin();assert!(b.allow_reuse());
+ }
+ #[test]fn bounded_retry_even_without_error(){
+  let mut b=RecoveryBudget::default();b.begin();assert!(!b.retry_due(349,true));assert!(b.retry_due(350,true));assert!(!b.retry_due(999,false));assert!(b.retry_due(1000,false));
+ }
+ #[test]fn audio_backpressure(){
+  assert!(!audio_defer(94,75));assert!(audio_defer(95,75));
+  assert_eq!(audio_resume(75,true),60);assert_eq!(audio_resume(110,true),95);assert_eq!(audio_resume(75,false),75);
+ }
+}

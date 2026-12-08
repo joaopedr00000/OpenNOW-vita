@@ -51,8 +51,8 @@ const MAX_OUTPUT_HEIGHT: u32 = 720;
 const DEFAULT_STREAM_WIDTH: u32 = NATIVE_OUTPUT_WIDTH;
 const DEFAULT_STREAM_HEIGHT: u32 = NATIVE_OUTPUT_HEIGHT;
 
-// 250ms made keyframe requests pile up on a lossy vita link (#35); 500ms matches OpenNOW desktop
-const PLI_MIN_INTERVAL: Duration = Duration::from_millis(500);
+// GV19: shared one-second limit for all recovery paths prevents keyframe storms.
+const PLI_MIN_INTERVAL: Duration = Duration::from_millis(1000);
 const QUEUE_FULL_RECOVERY_THRESHOLD: f32 = 5.0;
 const VIDEO_STALL_PLI: Duration = Duration::from_secs(2);
 const VIDEO_STALL_FAIL: Duration = Duration::from_secs(15);

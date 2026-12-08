@@ -38,7 +38,7 @@ const AUDIO_START_BUFFER_BYTES: u32 = AUDIO_BYTES_PER_SECOND * 40 / 1_000;
 
 /// How long the queue must stay empty before playback is treated as genuinely over rather than
 /// momentarily starved.
-const STREAM_IDLE_PAUSE: Duration = Duration::from_millis(12);
+const STREAM_IDLE_PAUSE: Duration = Duration::from_millis(20);
 /// Hard reset, kept well above the ceiling so it only fires when something is genuinely wrong -
 /// ordinary drift is handled by dropping single frames at `MAX_QUEUED_AUDIO_BYTES`.
 const AUDIO_RESYNC_BYTES: u32 = AUDIO_BYTES_PER_SECOND * 150 / 1_000;
@@ -264,6 +264,7 @@ struct JitterBuffer {
     recovered_count: u64,
     concealed_count: u64,
     late_drops: u64,
+    overflow_skips: u64,
 }
 
 impl JitterBuffer {
@@ -283,6 +284,7 @@ impl JitterBuffer {
             recovered_count: 0,
             concealed_count: 0,
             late_drops: 0,
+            overflow_skips: 0,
         }
     }
 
@@ -324,7 +326,16 @@ impl JitterBuffer {
             return;
         }
         if self.packets.len() >= MAX_JITTER_PACKETS {
-            self.packets.pop_front();
+            // Explicit bounded catch-up; avoid PLC for intentionally discarded audio.
+            if let Some(old)=self.packets.pop_front(){
+                self.overflow_skips+=1;
+                if self.have_expected && (old.sequence.wrapping_sub(self.expected_sequence)as i16)>=0{
+                    self.expected_sequence=old.sequence.wrapping_add(1);
+                }
+            }
+            if self.have_expected && (packet.sequence.wrapping_sub(self.expected_sequence)as i16)<0{
+                self.late_drops+=1;return;
+            }
         }
         let position = self
             .packets
@@ -492,6 +503,8 @@ struct AudioStats {
     stretch_frames: AtomicU64,
     rebuffer_count: AtomicU64,
     queue_resets: AtomicU64,
+    jitter_overflow: AtomicU64,
+    queue_deferrals: AtomicU64,
 }
 
 static STATS: AudioStats = AudioStats {
@@ -511,6 +524,8 @@ static STATS: AudioStats = AudioStats {
     stretch_frames: AtomicU64::new(0),
     rebuffer_count: AtomicU64::new(0),
     queue_resets: AtomicU64::new(0),
+    jitter_overflow: AtomicU64::new(0),
+    queue_deferrals: AtomicU64::new(0),
 };
 
 fn reset_stats() {
@@ -530,12 +545,14 @@ fn reset_stats() {
     STATS.stretch_frames.store(0, Ordering::Relaxed);
     STATS.rebuffer_count.store(0, Ordering::Relaxed);
     STATS.queue_resets.store(0, Ordering::Relaxed);
+    STATS.jitter_overflow.store(0,Ordering::Relaxed);
+    STATS.queue_deferrals.store(0,Ordering::Relaxed);
 }
 
 /// One line of audio diagnostics for the streaming overlay.
 pub fn stats_line() -> String {
     format!(
-        "aud target:{}ms trim:{} q:{}ms und:{} rx:{} dec:{} plc:{} red:{} late:{} drop:{}/{} err:{} gain:{:.2}x stretch:{} rebuffer:{} resets:{}",
+        "aud target:{}ms trim:{} q:{}ms und:{} rx:{} dec:{} plc:{} red:{} late:{} drop:{}/{} err:{} gain:{:.2}x stretch:{} rebuffer:{} resets:{} jitter_skip:{} deferred:{}",
         STATS.target_ms.load(Ordering::Relaxed),
         STATS.trim_frames.load(Ordering::Relaxed),
         STATS.queued_ms.load(Ordering::Relaxed),
@@ -552,6 +569,8 @@ pub fn stats_line() -> String {
         STATS.stretch_frames.load(Ordering::Relaxed),
         STATS.rebuffer_count.load(Ordering::Relaxed),
         STATS.queue_resets.load(Ordering::Relaxed),
+        STATS.jitter_overflow.load(Ordering::Relaxed),
+        STATS.queue_deferrals.load(Ordering::Relaxed),
     )
 }
 
@@ -749,6 +768,7 @@ fn spawn_decode_worker(device: AudioDevice) -> Result<(SyncSender<AudioPacket>, 
             );
             let mut jitter = JitterBuffer::new(TARGET_BUFFER_MS);
             let mut started = false;
+            let mut rebuffering=false;
             let lab_audio=crate::gv15_lab::profile().audio();
             let mut target_ms = crate::gv18_policy::AUDIO_START_MS;
             let mut last_dry_raise=Instant::now();
@@ -767,8 +787,8 @@ fn spawn_decode_worker(device: AudioDevice) -> Result<(SyncSender<AudioPacket>, 
                 match packets_rx.recv_timeout(poll_interval) {
                     Ok(packet) => {
                         if last_packet.elapsed() >= EPOCH_RESET_GAP {
-                            device.set_paused(true); device.clear(); started = false;
-                            jitter = JitterBuffer::new(TARGET_BUFFER_MS);
+                            device.set_paused(true); device.clear(); started = false;rebuffering=false;
+                            jitter.reset(jitter.initial_hold,Instant::now());
                             if let Ok(new_decoder) = NativeOpusDecoder::new() { decoder = new_decoder; }
                             gain.reset(); empty_since = None; low_water = u32::MAX;
                             // Keep the learned target across a transport pause in the same session.
@@ -795,7 +815,7 @@ fn spawn_decode_worker(device: AudioDevice) -> Result<(SyncSender<AudioPacket>, 
                     let depth=queued/(AUDIO_BYTES_PER_SECOND/1_000);
                     low_water=low_water.min(depth);
                     healthy_samples=healthy_samples.saturating_add(1);
-                    if depth<=10 && last_packet.elapsed()<EPOCH_RESET_GAP && last_dry_raise.elapsed()>=Duration::from_secs(2){
+                    if depth<=10 && last_packet.elapsed()<EPOCH_RESET_GAP && last_dry_raise.elapsed()>=Duration::from_secs(5){
                         target_ms=crate::gv18_policy::audio_raise(target_ms,depth==0);
                         last_dry_raise=Instant::now();last_adjustment=Instant::now();low_water=u32::MAX;healthy_samples=0;
                     }
@@ -810,10 +830,10 @@ fn spawn_decode_worker(device: AudioDevice) -> Result<(SyncSender<AudioPacket>, 
                     let since = *empty_since.get_or_insert_with(Instant::now);
                     if started && since.elapsed() >= STREAM_IDLE_PAUSE {
                         device.set_paused(true);
-                        started = false;
+                        started = false;rebuffering=true;
                         STATS.rebuffer_count.fetch_add(1,Ordering::Relaxed);
                         if last_packet.elapsed() < EPOCH_RESET_GAP {
-                            if last_dry_raise.elapsed()>=Duration::from_secs(2){target_ms=crate::gv18_policy::audio_raise(target_ms,true);last_dry_raise=Instant::now();}
+                            if last_dry_raise.elapsed()>=Duration::from_secs(5){target_ms=crate::gv18_policy::audio_raise(target_ms,true);last_dry_raise=Instant::now();}
                             last_adjustment=Instant::now();low_water=u32::MAX;healthy_samples=0;
                         }
                     }
@@ -827,7 +847,14 @@ fn spawn_decode_worker(device: AudioDevice) -> Result<(SyncSender<AudioPacket>, 
                 }
                 STATS.target_ms.store(target_ms, Ordering::Relaxed);
 
-                while let Some(release) = jitter.next() {
+                STATS.jitter_overflow.store(jitter.overflow_skips,Ordering::Relaxed);
+                loop {
+                    let depth=device.queued_bytes()/(AUDIO_BYTES_PER_SECOND/1000);
+                    if started && crate::gv18_policy::audio_defer(depth,target_ms){
+                        if !jitter.packets.is_empty(){STATS.queue_deferrals.fetch_add(1,Ordering::Relaxed);}
+                        break;
+                    }
+                    let Some(release)=jitter.next()else{break;};
                     let samples_per_channel = match release {
                         Release::Payload {
                             payload,
@@ -894,7 +921,7 @@ fn spawn_decode_worker(device: AudioDevice) -> Result<(SyncSender<AudioPacket>, 
                         // Genuinely drifting: nothing short of a reset brings latency back.
                         device.set_paused(true);
                         device.clear();
-                        started = false;
+                        started = false;rebuffering=true;
                         STATS.queue_resets.fetch_add(1,Ordering::Relaxed);
                     } else if queued.saturating_add(frame_bytes) > AUDIO_BYTES_PER_SECOND * (target_ms + if lab_audio{40}else{60}) / 1000 {
                         // A burst. Dropping this frame keeps playback continuous, where clearing
@@ -903,9 +930,10 @@ fn spawn_decode_worker(device: AudioDevice) -> Result<(SyncSender<AudioPacket>, 
                         continue;
                     }
                     device.queue(frame);
-                    if !started && device.queued_bytes() >= AUDIO_BYTES_PER_SECOND * target_ms / 1000 {
+                    let resume_ms=crate::gv18_policy::audio_resume(target_ms,rebuffering);
+                    if !started && device.queued_bytes() >= AUDIO_BYTES_PER_SECOND * resume_ms / 1000 {
                         device.set_paused(false);
-                        started = true;
+                        started = true;rebuffering=false;empty_since=None;
                     }
                 }
             }
