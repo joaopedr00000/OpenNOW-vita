@@ -180,7 +180,7 @@ mod vita {
                 size: size_of::<SceVideodecQueryInitInfoHwAvcdec>() as u32,
                 horizontal: width,
                 vertical: height,
-                numOfRefFrames: AVCDEC_NUM_REF_FRAMES,
+                numOfRefFrames: crate::gv15_lab::gv17_refs(),
                 numOfStreams: 1,
             }
         }
@@ -251,7 +251,7 @@ mod vita {
         fn initialize(width: u32, height: u32) -> Result<Self> {
             let module_loaded = Self::load_module()?;
             // New explicit comparison marker avoids reusing old public-decoder flags.
-            let public=false;
+            let public=crate::gv15_lab::gv17_public();
             crate::log_stream!("GV06 requested_backend={}",if public {"public"}else{"internal"});
             let result=if public {
                 unsafe {Self::initialize_public(width,height)}.map(|_|LibraryBackend::Public)
@@ -316,7 +316,7 @@ mod vita {
                 let mut query = SceAvcdecQueryDecoderInfo {
                     horizontal: config.decode_width,
                     vertical: config.decode_height,
-                    numOfRefFrames: AVCDEC_NUM_REF_FRAMES,
+                    numOfRefFrames: crate::gv15_lab::gv17_refs(),
                 };
                 let mut decoder_info = SceAvcdecDecoderInfo { frameMemSize: 0 };
                 let ret = if uses_internal {

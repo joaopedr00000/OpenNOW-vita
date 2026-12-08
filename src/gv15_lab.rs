@@ -63,3 +63,17 @@ pub fn median_probe(samples:&mut [u32])->Option<u32>{
  pub fn texture_guard()->bool{texture_count(if profile().texture(){4}else{3})>=4}
  pub fn probe_us()->u64{LAB_PROBE_US.load(std::sync::atomic::Ordering::Acquire)}
  pub fn reuse_decoder()->bool{LAB_REUSE.load(std::sync::atomic::Ordering::Acquire)}
+
+ // GV17: these options are set before creating the worker and decoder.
+ static GV17_FIXTURE:std::sync::atomic::AtomicU8=std::sync::atomic::AtomicU8::new(0);
+ static GV17_REFS:std::sync::atomic::AtomicU8=std::sync::atomic::AtomicU8::new(1);
+ static GV17_PUBLIC:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
+ static GV17_RAW:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
+ pub fn set_gv17(fixture:u8,refs:u8,public:bool,raw:bool){
+     use std::sync::atomic::Ordering::Release;
+     GV17_FIXTURE.store(fixture,Release);GV17_REFS.store(refs,Release);GV17_PUBLIC.store(public,Release);GV17_RAW.store(raw,Release);
+ }
+ pub fn gv17_fixture()->u8{GV17_FIXTURE.load(std::sync::atomic::Ordering::Acquire)}
+ pub fn gv17_refs()->u32{u32::from(GV17_REFS.load(std::sync::atomic::Ordering::Acquire).clamp(1,4))}
+ pub fn gv17_public()->bool{GV17_PUBLIC.load(std::sync::atomic::Ordering::Acquire)}
+ pub fn gv17_raw()->bool{GV17_RAW.load(std::sync::atomic::Ordering::Acquire)}

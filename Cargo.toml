@@ -43,10 +43,10 @@ ring = { git = "https://github.com/vita-rust/ring.git", branch = "v0.17.14-vita"
 rtc-shared = { git = "https://github.com/Day-OS/rtc.git", branch = "vita" }
 
 [package.metadata.vita]
-title_id = "GV16LAB01"
-title_name = "OpenNOW GV16 ULL Lab"
+title_id = "GV17LAB01"
+title_name = "OpenNOW GV17 AVCDEC Lab"
 assets = "static"
-vita_mksfoex_flags = ["-s", "APP_VER=00.53"]
+vita_mksfoex_flags = ["-s", "APP_VER=00.54"]
 
 [profile.release]
 # Nothing tuned the release profile before. On armv7 these are typically worth 5-15% for build

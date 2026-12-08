@@ -5,7 +5,7 @@ use super::*;
 pub(super) struct Scheduler {
     clock:timing::PtsClock,
     cadence:timing::FeedCadence,
-    pending:VecDeque<(u64,Instant,Instant,u64)>,
+    pending:VecDeque<(u64,Instant,Instant,u64,u32)>,
     seq:u64,last_pts:u64,last_output:u64,last_submit:Option<Instant>,
     generation:Option<u64>,ever_output:bool,pull_disabled:bool,probe:timing::PullProbe,
     fast_pull:timing::FastPull,
@@ -132,7 +132,7 @@ impl Scheduler {
             std::thread::sleep(Duration::from_micros(500));
         };
         m.lab_target.record(t0.elapsed());m.lab_queue.record(au.enqueued_at.elapsed());
-        if !m.au_normalization_disabled.load(Ordering::Relaxed){
+        if !crate::gv15_lab::gv17_raw() && !m.au_normalization_disabled.load(Ordering::Relaxed){
             match super::super::au_normalize::normalize(&mut au.data){
                 super::super::au_normalize::Normalized::Applied=>{m.au_normalized.fetch_add(1,Ordering::Relaxed);},
                 super::super::au_normalize::Normalized::Bypassed=>{m.au_bypassed.fetch_add(1,Ordering::Relaxed);},
@@ -142,7 +142,7 @@ impl Scheduler {
         self.seq=self.seq.saturating_add(1);
         let started=Instant::now();self.last_submit=Some(started);
         if self.pending.len()==32{self.pending.pop_front();}
-        self.pending.push_back((pts,au.enqueued_at,started,self.seq));
+        self.pending.push_back((pts,au.enqueued_at,started,self.seq,au.rtp_timestamp));
         let mut picture_elapsed=Duration::ZERO;
         let result=catch_unwind(AssertUnwindSafe(||{
             let d=decoder.as_mut().unwrap();
@@ -260,7 +260,7 @@ impl Scheduler {
     fn publish(&mut self,id:u64,target:super::super::DirectVideoTargetGuard<'_>,latest:&Mutex<Option<(u64,DecodedFrame)>>,frame_id:&mut u64,m:&VideoMetrics,generation:&AtomicU64,current:u64){
         if id<=self.old_pts_floor && self.old_pts_floor!=0{return;}
         let Some(i)=self.pending.iter().position(|x|x.0==id)else{m.public_unknown_pts.fetch_add(1,Ordering::Relaxed);m.lab_unmatched.fetch_add(1,Ordering::Relaxed);self.bad_output_run=self.bad_output_run.saturating_add(1);return;};
-        let (_,enqueued,submitted,ordinal)=self.pending.remove(i).unwrap();
+        let (_,enqueued,submitted,ordinal,rtp_timestamp)=self.pending.remove(i).unwrap();
         if id<=self.last_output || generation.load(Ordering::Acquire)!=current{return;}
         self.last_output=id;self.last_output_seq=ordinal;self.ever_output=true;
         // Outputs older than the newest published PTS can never be shown.
@@ -273,6 +273,26 @@ impl Scheduler {
         }
         self.bad_output_run=0;
         m.lab_decoder_age.record(submitted.elapsed());m.lab_pts_distance.record(Duration::from_millis(self.seq.saturating_sub(ordinal)));
+        // Check the output while its slot remains exclusively owned by the worker.
+        if target.format()==VideoPixelFormat::Nv12 {
+            if let Some(reference)=crate::offline_lab::expected_luma(rtp_timestamp){
+                let t=target.target();
+                if t.ptr!=0 && t.pitch>=960 && t.capacity>=t.pitch.saturating_mul(540){
+                    let mut samples=[0u8;64];
+                    for y in 0..8usize {for x in 0..8usize {
+                        let row=(2*y+1)*540/16;let col=(2*x+1)*960/16;
+                        samples[y*8+x]=unsafe{std::ptr::read_volatile((t.ptr as *const u8).add(row*t.pitch as usize+col))};
+                    }}
+                    let error:u64=samples.iter().zip(reference).map(|(a,b)|u64::from(a.abs_diff(*b))).sum();
+                    let span=samples.iter().max().unwrap()-samples.iter().min().unwrap();
+                    m.gv17_checked.fetch_add(1,Ordering::Relaxed);
+                    m.gv17_abs_error.fetch_add(error,Ordering::Relaxed);
+                    if span<8{m.gv17_flat.fetch_add(1,Ordering::Relaxed);}
+                    if error>64*12{m.gv17_mismatch.fetch_add(1,Ordering::Relaxed);}
+                    if ordinal==self.seq{m.gv17_same_au.fetch_add(1,Ordering::Relaxed);}
+                }
+            }
+        }
         let (texture_index,generation)=target.publish(Some(enqueued));*frame_id+=1;
         if let Ok(mut s)=latest.lock(){*s=Some((*frame_id,DecodedFrame{texture_index,generation}));}
     }

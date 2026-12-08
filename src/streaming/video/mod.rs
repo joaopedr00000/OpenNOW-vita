@@ -339,6 +339,11 @@ pub struct VideoMetrics {
     pub gv16_probe_hits: AtomicU64,
     pub gv16_probe_unmatched: AtomicU64,
     pub gv16_reused: AtomicU64,
+    pub gv17_checked: AtomicU64,
+    pub gv17_abs_error: AtomicU64,
+    pub gv17_flat: AtomicU64,
+    pub gv17_mismatch: AtomicU64,
+    pub gv17_same_au: AtomicU64,
     pub gv13_stale_queue: AtomicU64,
     pub gv13_blocked_aus: AtomicU64,
     /// Access units accepted into the decode queue.

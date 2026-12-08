@@ -305,7 +305,7 @@ impl VitaSurface {
             egui::CentralPanel::default().show(ctx,|ui|{
                 ui.add_space(105.0);
                 ui.vertical_centered(|ui|{
-                    ui.heading(egui::RichText::new("OpenNOW / GV16L").size(34.0));
+                    ui.heading(egui::RichText::new("OpenNOW / GV17L").size(34.0));
                     ui.add_space(24.0);
                     ui.label(egui::RichText::new(title).size(25.0));
                     ui.add_space(16.0);
@@ -313,7 +313,7 @@ impl VitaSurface {
                     ui.add_space(24.0);
                     ui.add(egui::ProgressBar::new(progress.clamp(0.0,1.0)).desired_width(600.0));
                     ui.add_space(20.0);
-                    ui.label("START: stop / Logs: ux0:/data/opennow/logs/gv16-offline/");
+                    ui.label("START: stop / Logs: ux0:/data/opennow/logs/gv17-offline/");
                 });
             });
         });
