@@ -441,7 +441,7 @@ pub struct App {
     /// debounce elapses if the user hasn't typed anything new since.
     last_dispatched_search_query: Option<String>,
     pub(crate) confirm_exit: bool,
-    /// Whether the streaming toolbar is visible. Hold SELECT five seconds to toggle it.
+    /// Whether the streaming toolbar is visible. Hold SELECT two seconds to toggle it.
     pub(crate) toolbar_expanded: bool,
     /// Whether the in-stream controls quick modal (L2/R2 & L3/R3 settings) is showing.
     pub(crate) show_controls_modal: bool,

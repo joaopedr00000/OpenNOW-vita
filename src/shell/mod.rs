@@ -359,7 +359,7 @@ pub async fn run(mut app: App) -> Result<()> {
             if let Some(pad)=controller.as_ref(){
                 if pad.button(sdl2::controller::Button::Back){
                     let since=*select_since.get_or_insert_with(Instant::now);
-                    if !select_consumed && since.elapsed()>=Duration::from_secs(5){
+                    if !select_consumed && since.elapsed()>=Duration::from_secs(2){
                         select_consumed=true;select_pulse_until=None;
                         direct_commands.push(crate::input::AppCommand::ToggleToolbar);
                     }
