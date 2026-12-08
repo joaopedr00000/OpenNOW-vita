@@ -183,7 +183,7 @@ fn is_valid(provider: &GfnProvider) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
-const CACHE_PATH: &str = "ux0:data/opennow-vita/providers.json";
+const CACHE_PATH: &str = "ux0:data/opennow-vita-test/providers.json";
 
 #[derive(Serialize, Deserialize)]
 struct ProviderCache {

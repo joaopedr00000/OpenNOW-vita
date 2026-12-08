@@ -226,6 +226,10 @@ pub async fn run(mut app: App) -> Result<()> {
     let mut rear_touch = RearTouchTriggers::default();
     let mut stick_zones = crate::input::FrontStickZones::default();
     let mut was_streaming = false;
+    let mut select_since:Option<Instant>=None;
+    let mut select_consumed=false;
+    let mut select_pulse_until:Option<Instant>=None;
+    let mut select_session:Option<Instant>=None;
     let mut frame_stats = FrameStats::default();
     let mut last_present = Instant::now();
     let mut overlay_cache:Option<(Instant,Instant,bool,bool)>=None;
@@ -346,6 +350,27 @@ pub async fn run(mut app: App) -> Result<()> {
             None => held_direction = None,
         }
 
+        let session=match &app.state{AppState::Streaming{session_start,..}=>Some(*session_start),_=>None};
+        if session!=select_session{
+            select_session=session;select_since=None;select_consumed=false;select_pulse_until=None;
+            app.toolbar_expanded=false;
+        }
+        if session.is_some(){
+            if let Some(pad)=controller.as_ref(){
+                if pad.button(sdl2::controller::Button::Back){
+                    let since=*select_since.get_or_insert_with(Instant::now);
+                    if !select_consumed && since.elapsed()>=Duration::from_secs(5){
+                        select_consumed=true;select_pulse_until=None;
+                        direct_commands.push(crate::input::AppCommand::ToggleToolbar);
+                    }
+                }else if select_since.take().is_some(){
+                    if !select_consumed && !app.toolbar_expanded && !app.ui_owns_touch(){
+                        select_pulse_until=Some(Instant::now()+Duration::from_millis(80));
+                    }
+                    select_consumed=false;
+                }
+            }else{select_since=None;select_consumed=false;select_pulse_until=None;}
+        }
         let had_direct_commands=!direct_commands.is_empty();
         for command in direct_commands {
             app.handle_command(command).await?;
@@ -369,7 +394,10 @@ pub async fn run(mut app: App) -> Result<()> {
                 }
             }
             if let (Some(peer), Some(active_controller)) = (streaming_peer, controller.as_ref()) {
-                peer.send_gamepad(gamepad_snapshot(active_controller, &rear_touch, &stick_zones));
+                let mut pad=gamepad_snapshot(active_controller,&rear_touch,&stick_zones);
+                pad.buttons &= !0x0020;
+                if select_pulse_until.is_some_and(|until|Instant::now()<until){pad.buttons|=0x0020;}
+                peer.send_gamepad(pad);
                 crate::input::stick_zone_stats::record_clicks(
                     stick_zones.left_stick_click(),
                     stick_zones.right_stick_click(),
@@ -516,7 +544,12 @@ pub async fn run(mut app: App) -> Result<()> {
                             break;
                         }
                         event_pump.pump_events();
-                        if let (Some(peer),Some(controller))=(streaming_peer,controller.as_ref()) {peer.send_gamepad(gamepad_snapshot(controller,&rear_touch,&stick_zones));}
+                        if let (Some(peer),Some(controller))=(streaming_peer,controller.as_ref()) {
+                             let mut pad=gamepad_snapshot(controller,&rear_touch,&stick_zones);
+                             pad.buttons&=!0x0020;
+                             if select_pulse_until.is_some_and(|until|Instant::now()<until){pad.buttons|=0x0020;}
+                             peer.send_gamepad(pad);
+                         }
                         let wait = fast_deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(4));
                         tokio::select! { _ = output.frame_ready.notified()=>{}, _=tokio::time::sleep(wait)=>{} }
                     }

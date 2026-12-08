@@ -8,8 +8,8 @@
 
 use std::time::{Duration, Instant};
 
-const STORE_PATH: &str = "ux0:data/opennow-vita/link-bitrate.txt";
-const STORE_DIR: &str = "ux0:data/opennow-vita";
+const STORE_PATH: &str = "ux0:data/opennow-vita-test/link-bitrate.txt";
+const STORE_DIR: &str = "ux0:data/opennow-vita-test";
 
 /// Never ask for less than this: below it the picture is unusable anyway, so a bad measurement
 /// should not be able to strand the client on a permanently terrible stream.
@@ -153,7 +153,7 @@ pub fn ceiling_mbps() -> u32 {
     if let Some(cap)=crate::gv15_lab::profile().ceiling(){return cap;}
     // Experimental quality test: avoid inheriting the 8–9 Mbps ratchet from older builds.
     // The server bandwidth estimator remains enabled. Marker restores learned ceiling.
-    if !std::path::Path::new("ux0:/data/opennow/learned-bitrate").exists() { return MAX_CEILING_MBPS; }
+    if !std::path::Path::new("ux0:/data/opennow-vita-test/learned-bitrate").exists() { return MAX_CEILING_MBPS; }
     let Some(raw) = stored_ceiling() else {
         return DEFAULT_CEILING_MBPS;
     };

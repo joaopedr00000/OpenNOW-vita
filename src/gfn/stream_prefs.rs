@@ -1,15 +1,15 @@
 use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
 
-const STORE_DIR: &str = "ux0:data/opennow-vita";
-const SETTINGS_JSON_PATH: &str = "ux0:data/opennow-vita/settings.json";
+const STORE_DIR: &str = "ux0:data/opennow-vita-test";
+const SETTINGS_JSON_PATH: &str = "ux0:data/opennow-vita-test/settings.json";
 
 // Old paths for one-time legacy migration
-const FPS_STORE_PATH: &str = "ux0:data/opennow-vita/stream-fps.txt";
-const TRIGGER_STORE_PATH: &str = "ux0:data/opennow-vita/trigger-intensity.txt";
-const AUDIO_BOOST_STORE_PATH: &str = "ux0:data/opennow-vita/audio-boost.txt";
-const CONTROLS_HINT_STORE_PATH: &str = "ux0:data/opennow-vita/controls-hint-seen.txt";
-const STICK_ZONES_STORE_PATH: &str = "ux0:data/opennow-vita/stick-zones.txt";
+const FPS_STORE_PATH: &str = "ux0:data/opennow-vita-test/stream-fps.txt";
+const TRIGGER_STORE_PATH: &str = "ux0:data/opennow-vita-test/trigger-intensity.txt";
+const AUDIO_BOOST_STORE_PATH: &str = "ux0:data/opennow-vita-test/audio-boost.txt";
+const CONTROLS_HINT_STORE_PATH: &str = "ux0:data/opennow-vita-test/controls-hint-seen.txt";
+const STICK_ZONES_STORE_PATH: &str = "ux0:data/opennow-vita-test/stick-zones.txt";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {

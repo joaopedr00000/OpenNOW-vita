@@ -21,7 +21,7 @@ pub const MAX_CACHED_COVERS: usize = 24;
 pub const MAX_CACHED_ICONS: usize = 256;
 
 /// Where downloaded cover bytes are kept between runs, alongside the token store.
-const COVER_DISK_CACHE_DIR: &str = "ux0:data/opennow-vita/covers";
+const COVER_DISK_CACHE_DIR: &str = "ux0:data/opennow-vita-test/covers";
 
 /// How long a failed cover download is remembered before another attempt is allowed.
 const COVER_RETRY_AFTER: Duration = Duration::from_secs(30);

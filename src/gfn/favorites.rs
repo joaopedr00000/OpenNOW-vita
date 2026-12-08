@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 
 use super::catalog::GameSummary;
 
-const STORE_DIR: &str = "ux0:data/opennow-vita";
-const STORE_PATH: &str = "ux0:data/opennow-vita/favorites.txt";
+const STORE_DIR: &str = "ux0:data/opennow-vita-test";
+const STORE_PATH: &str = "ux0:data/opennow-vita-test/favorites.txt";
 
 /// A starred game, as much of it as is needed to show a row without the catalog loaded.
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -3957,12 +3957,6 @@ fn streaming_screen(
                     if collapse.clicked() {
                         command = Some(AppCommand::ToggleToolbar);
                     }
-                } else {
-                    let expand = stream_icon_button(ui, StreamIcon::Expand, ACCENT);
-                    reserve_stream_touch(ui.ctx(), expand.rect);
-                    if expand.clicked() {
-                        command = Some(AppCommand::ToggleToolbar);
-                    }
                 }
             });
         });

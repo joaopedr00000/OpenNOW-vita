@@ -41,7 +41,7 @@ impl StreamSettings {
     /// measured session actually achieved (`gfn::link_estimate`).
     pub fn for_vita() -> Self {
         Self {
-            resolution: if std::path::Path::new("ux0:/data/opennow/quality-720p").exists() { "1280x720".to_owned() } else { "960x544".to_owned() },
+            resolution: "960x544".to_owned(),
             fps: super::stream_prefs::fps().value(),
             max_bitrate_mbps: super::link_estimate::ceiling_mbps(),
             bit_depth: super::stream_prefs::color_depth().stream_bit_depth(),

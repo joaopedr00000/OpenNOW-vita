@@ -380,8 +380,6 @@ async fn run_peer(
 
     let sanitized_offer = crate::gfn::sdp::sanitize_offer(&setup.offer_sdp, &setup.server_ip);
     let ri_caps = crate::gfn::sdp::parse_ri_input_capabilities(&setup.offer_sdp);
-    let _ = std::fs::write("ux0:data/opennow-vita/offer-raw.sdp", &setup.offer_sdp);
-    let _ = std::fs::write("ux0:data/opennow-vita/offer-sanitized.sdp", &sanitized_offer);
     let video_payload_types = crate::gfn::sdp::h264_payload_types(&sanitized_offer);
     let audio_payload_types = crate::gfn::sdp::opus_payload_types(&sanitized_offer);
 
@@ -482,7 +480,7 @@ async fn run_peer(
         }
     };
     let profile=crate::gv15_lab::profile();
-    let partial_experiment=profile==crate::gv15_lab::Profile::Partial || std::path::Path::new("ux0:/data/opennow/gv13-partial-input").exists();
+    let partial_experiment=false;
     let partial_lifetime=if partial_experiment{ri_caps.partial_reliable_threshold_ms.min(50)}else{ri_caps.partial_reliable_threshold_ms};
     let partial_input_channel_id = match pc.create_data_channel(
         "input_channel_partially_reliable",
@@ -502,7 +500,7 @@ async fn run_peer(
     };
     let mut partial_input_ready = false;
     let mut partial_sequence: u16 = 0;
-    let force_reliable=!partial_experiment || std::path::Path::new("ux0:/data/opennow/gv12-reliable-input").exists();
+    let force_reliable=true;
     let mut last_route_partial:Option<bool>=None;
     let mut partial_sent=0u64;
     let mut reliable_sent=0u64;
@@ -551,13 +549,11 @@ async fn run_peer(
     );
     let mut saved_answer_sdp = munged_answer_sdp.clone();
     let answer_sdp = answer.sdp.clone();
-    let _ = std::fs::write("ux0:data/opennow-vita/answer.sdp", &saved_answer_sdp);
     let nvst_sdp = crate::gfn::sdp::build_nvst_sdp_from_answer(
         &answer_sdp,
         &stream_settings,
         &ri_caps,
     );
-    let _ = std::fs::write("ux0:data/opennow-vita/nvst.sdp", &nvst_sdp);
     log_stream!(
         "session profile {}x{} @ {}fps ref_frames={} bitrate_ceiling={}Mbps peer_loop=reorder_grace_drain decoder=avcdec_auto present=latest",
         stream_settings
@@ -590,8 +586,7 @@ async fn run_peer(
     }));
 
     let mut video_rtp = crate::gfn::rtp::VideoRtp::new(setup.stream_width, setup.stream_height);
-    let strict = std::path::Path::new("ux0:/data/opennow/strict-recovery").exists() && !std::path::Path::new("ux0:/data/opennow/relaxed-recovery").exists();
-    let strict=strict || profile==crate::gv15_lab::Profile::Integrity;
+    let strict=true; // complete clean IDR required after lost references; GV16/GV17 reuse path.
     video_rtp.set_strict_recovery(strict);
     if profile.network(){video_rtp.set_max_reorder_grace(16_000);}
     log_stream!("GV04 strict_recovery={strict}");

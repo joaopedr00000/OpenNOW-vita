@@ -251,7 +251,7 @@ mod vita {
         fn initialize(width: u32, height: u32) -> Result<Self> {
             let module_loaded = Self::load_module()?;
             // New explicit comparison marker avoids reusing old public-decoder flags.
-            let public=std::path::Path::new("ux0:/data/opennow/gv09-public-decoder").exists();
+            let public=false;
             crate::log_stream!("GV06 requested_backend={}",if public {"public"}else{"internal"});
             let result=if public {
                 unsafe {Self::initialize_public(width,height)}.map(|_|LibraryBackend::Public)

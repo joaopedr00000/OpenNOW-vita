@@ -42,7 +42,7 @@ impl Sampler {
     pub(super) fn new(tx:UnboundedSender<PeerCommand>)->Self{
         let state=Arc::new(Mutex::new(State::default()));let running=Arc::new(AtomicBool::new(true));
         #[cfg(target_os="vita")]
-        if !std::path::Path::new("ux0:/data/opennow/sdl-input").exists(){
+        if !std::path::Path::new("ux0:/data/opennow-vita-test/sdl-input").exists(){
             let state=state.clone();let running=running.clone();
             let _=std::thread::Builder::new().name("opennow-native-pad".into()).spawn(move||{
                 let mut cache=hardware::Cache::default();let mut prev=None;let mut last_stamp=None;let mut fresh_at=Instant::now();

@@ -27,8 +27,8 @@ const DEFAULT_POLL_INTERVAL_SECS: u64 = 5;
 /// Fallback device-code validity if NVIDIA's response omits `expires_in`.
 const DEFAULT_CHALLENGE_TTL_SECS: u64 = 600;
 
-const TOKEN_STORE_DIR: &str = "ux0:data/opennow-vita";
-const TOKEN_STORE_PATH: &str = "ux0:data/opennow-vita/gfn-auth.json";
+const TOKEN_STORE_DIR: &str = "ux0:data/opennow-vita-test";
+const TOKEN_STORE_PATH: &str = "ux0:data/opennow-vita-test/gfn-auth.json";
 const TOKEN_STORE_VERSION: u8 = 1;
 const TOKEN_KEY_MAGIC: &[u8; 8] = b"JVATKY01";
 const TOKEN_KEY_SIZE: usize = 32;
@@ -729,7 +729,7 @@ pub fn tier_max_duration_secs(tier: Option<&str>) -> u32 {
     }
 }
 
-const DEVICE_ID_PATH: &str = "ux0:data/opennow-vita/device-id.txt";
+const DEVICE_ID_PATH: &str = "ux0:data/opennow-vita-test/device-id.txt";
 
 fn load_device_id() -> Option<String> {
     std::fs::read_to_string(DEVICE_ID_PATH)

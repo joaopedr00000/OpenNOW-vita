@@ -2,8 +2,8 @@
 //! needed bc if the app crashes/force-quits the normal stop never runs and the account gets
 //! locked out for a few min until nvidia reaps it. same idea as OpenNOW-Switch's cloud_session_state.cpp
 
-const STORE_DIR: &str = "ux0:data/opennow-vita";
-const STORE_PATH: &str = "ux0:data/opennow-vita/active-session.txt";
+const STORE_DIR: &str = "ux0:data/opennow-vita-test";
+const STORE_PATH: &str = "ux0:data/opennow-vita-test/active-session.txt";
 
 // session we opened but havent confirmed closed yet
 #[derive(Debug, Clone, PartialEq, Eq)]

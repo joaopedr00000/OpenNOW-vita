@@ -197,7 +197,7 @@ fn run_decode_loop(
     metrics: Arc<VideoMetrics>,
 ) {
     let mut decoder = Some(initial_decoder);
-    metrics.au_normalization_disabled.store(std::path::Path::new("ux0:/data/opennow/original-au").exists(), Ordering::Relaxed);
+    metrics.au_normalization_disabled.store(false, Ordering::Relaxed);
     crate::log_stream!("GV02 au_normalization={} ", !metrics.au_normalization_disabled.load(Ordering::Relaxed));
     let mut frame_id: u64 = 0;
     let mut public=public_scheduler::Scheduler::default();

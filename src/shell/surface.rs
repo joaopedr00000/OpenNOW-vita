@@ -153,11 +153,9 @@ impl VitaSurface {
             (0..texture_count).map(|_|create_one()).collect()
         };
         // B437 stable RGB565 baseline. Keep direct NV12 available as an A/B test.
-        let prefer_nv12=profile==crate::gv15_lab::Profile::Nv12 || std::path::Path::new("ux0:/data/opennow/gv12-nv12").exists();
-        let force_rgb565 = !force_iyuv && (!prefer_nv12 || std::path::Path::new("ux0:/data/opennow/rgb565-video").exists());
+        let force_rgb565 = false;
         crate::log_stream!("GV12 image_profile={} force_iyuv={force_iyuv}",if force_rgb565{"stable_bgr565"}else{"legacy_format_selection"});
-        let want_32_bit = !force_rgb565 && crate::gfn::stream_prefs::color_depth()
-            == crate::gfn::stream_prefs::ColorDepth::ThirtyTwoBit;
+        let want_32_bit = false; // NV12 preferred, BGR565 fallback.
         // NV12 first: the decoder skips RGB conversion and the GPU does colour + scaling
         // (turbo-green-vita measured this as its biggest decode-throughput win)
         let nv12 = (!force_rgb565 && !force_iyuv
@@ -261,7 +259,7 @@ impl VitaSurface {
         if let Some(output) = self.direct_video_output.take() {
             output.clear_targets();
         }
-        self.video_textures = None;
+        if let Some(textures)=self.video_textures.take(){for texture in textures{unsafe{texture.destroy();}}}
         self.displayed_video_texture = None;
         self.video_width = 0;
         self.video_height = 0;
