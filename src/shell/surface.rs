@@ -263,7 +263,11 @@ impl VitaSurface {
         if let Some(output) = self.direct_video_output.take() {
             output.clear_targets();
         }
-        self.video_textures = None;
+        // unsafe_textures disables automatic Texture destruction. The offline lab
+        // reuses this renderer across cases, so release the old SDL textures explicitly.
+        if let Some(textures) = self.video_textures.take() {
+            for texture in textures { unsafe { texture.destroy() }; }
+        }
         self.displayed_video_texture = None;
         self.video_width = 0;
         self.video_height = 0;
@@ -290,6 +294,37 @@ impl VitaSurface {
                 .context("failed to draw direct video frame")?;
         }
 
+        Ok(())
+    }
+
+    pub(crate) fn offline_status(&mut self, ctx:&egui::Context, title:&str, message:&str, progress:f32)->Result<()> {
+        let full=ctx.run(egui::RawInput {
+            screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(WIDTH as f32,HEIGHT as f32))),
+            ..Default::default()
+        },|ctx|{
+            egui::CentralPanel::default().show(ctx,|ui|{
+                ui.add_space(105.0);
+                ui.vertical_centered(|ui|{
+                    ui.heading(egui::RichText::new("OpenNOW / GV15L").size(34.0));
+                    ui.add_space(24.0);
+                    ui.label(egui::RichText::new(title).size(25.0));
+                    ui.add_space(16.0);
+                    ui.label(egui::RichText::new(message).size(19.0));
+                    ui.add_space(24.0);
+                    ui.add(egui::ProgressBar::new(progress.clamp(0.0,1.0)).desired_width(600.0));
+                    ui.add_space(20.0);
+                    ui.label("START: stop / Logs: ux0:/data/opennow/logs/gv15-offline/");
+                });
+            });
+        });
+        let primitives=ctx.tessellate(full.shapes,full.pixels_per_point);
+        let prepared=self.prepare_egui(full.pixels_per_point,&primitives,&full.textures_delta);
+        self.canvas.set_draw_color(sdl2::pixels::Color::RGB(16,24,34));
+        self.canvas.clear();
+        self.egui_painter.draw_prepared(&mut self.canvas,&full.textures_delta,prepared)?;
+        self.canvas.present();
+        // A status screen must never be counted as a decoded picture.
+        if let Some(output)=&self.direct_video_output{output.finish_present();}
         Ok(())
     }
 

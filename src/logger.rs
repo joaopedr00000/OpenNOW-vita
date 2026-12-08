@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender, RecvTimeoutError};
 use std::time::{Duration, Instant, SystemTime};
 
-pub const BUILD_ID: &str = "GV15L-0051";
+pub const BUILD_ID: &str = "GV15L-0052";
 static LOG_OK: AtomicBool = AtomicBool::new(false);
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 enum Event { Line(String, Option<String>), End(SyncSender<()>) }
@@ -18,7 +18,7 @@ pub fn logs_dir() -> PathBuf {
     if cfg!(target_os = "vita") { PathBuf::from("ux0:/data/opennow/logs/gv15-offline") } else { PathBuf::from("opennow/logs/gv15-offline") }
 }
 pub fn frame_stats_path() -> PathBuf { SESSION_DIR.get().cloned().unwrap_or_else(logs_dir).join("GV15L-frame.log") }
-pub fn build_status() -> &'static str { if LOG_OK.load(Ordering::Acquire) { BUILD_ID } else { "GV15L-0051 / LOG ERROR" } }
+pub fn build_status() -> &'static str { if LOG_OK.load(Ordering::Acquire) { BUILD_ID } else { "GV15L-0052 / LOG ERROR" } }
 pub fn dropped() -> u64 { DROPPED.load(Ordering::Relaxed) }
 fn timestamp() -> Duration { SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default() }
 fn open_fresh(path: &std::path::Path) -> Result<File> {

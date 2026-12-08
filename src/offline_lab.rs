@@ -33,18 +33,31 @@ fn pkt(seq:u16,ts:u32,marker:bool,payload:Bytes)->Packet{Packet{header:Header{ve
 #[derive(Default)]struct Counts{drop:u64,rescue:u64,expire:u64,pli:u64,packets:u64,injected:u64}
 impl Counts{fn add(&mut self,s:VideoSampleStats,pli:bool){self.drop+=u64::from(s.dropped);self.rescue+=u64::from(s.reorder_rescued);self.expire+=u64::from(s.reorder_expired);self.pli+=u64::from(pli);}}
 fn line(report:&mut std::fs::File,s:String)->Result<()>{writeln!(report,"{s}")?;report.flush()?;crate::log_stream!("{s}");Ok(())}
-fn run_case(c:Case,video:&sdl2::VideoSubsystem,events:&mut sdl2::EventPump,report:&mut std::fs::File)->Result<bool>{
+#[derive(Clone,Copy,PartialEq,Eq)]enum Outcome{Complete,Skipped,Failed,Stopped}
+fn stop_requested(events:&mut sdl2::EventPump)->bool{
+ events.poll_iter().any(|e|matches!(e,sdl2::event::Event::Quit{..}|sdl2::event::Event::ControllerButtonDown{button:sdl2::controller::Button::Start,..}|sdl2::event::Event::KeyDown{keycode:Some(sdl2::keyboard::Keycode::Escape),..}))
+}
+fn run_case(c:Case,index:usize,surface:&mut VitaSurface,ui:&egui::Context,events:&mut sdl2::EventPump,report:&mut std::fs::File)->Result<Outcome>{
  gv15_lab::set_offline_profile(c.1);
- let frames=fixture(c)?;let mut surface=VitaSurface::new(video)?;
+ let title=format!("Test {}/{}: {}",index+1,CASES.len(),c.0);
+ surface.offline_status(ui,&title,"Loading synthetic video...",0.0)?;
+ line(report,format!("CASE_INIT {} stage=fixture",c.0))?;
+ let frames=fixture(c)?;
+ surface.offline_status(ui,&title,"Initializing AVCDEC hardware decoder...",0.0)?;
+ line(report,format!("CASE_INIT {} stage=decoder",c.0))?;
  let out=Arc::new(DirectVideoOutput::new(W,H));let latest=Arc::new(Mutex::new(None));
  let worker=VideoDecodeWorker::spawn_for_fps(DecoderConfig{decode_width:W,decode_height:H,output_width:W,output_height:H},out.clone(),latest,c.2)?;
+ surface.offline_status(ui,&title,"Allocating video textures...",0.0)?;
+ line(report,format!("CASE_INIT {} stage=textures",c.0))?;
  surface.attach_output(out.clone())?;let actual=out.pixel_format();let expected=if c.1==Nv12{VideoPixelFormat::Nv12}else{VideoPixelFormat::Bgr565};let m=worker.metrics();
  line(report,format!("CASE_START {} profile={:?} requested={expected:?} actual={actual:?} backend={} fps={} cap={} link={:?} strict={} grace_us={} warmup={WARM} measure={MEASURE}",c.0,c.1,m.decoder_backend.load(Relaxed),c.2,c.3,c.4,c.5,c.6))?;
- if actual!=Some(expected)||m.decoder_backend.load(Relaxed)!=2{line(report,format!("CASE_SKIP {} wrong format/backend",c.0))?;drop(worker);surface.detach_direct_video_output();return Ok(true);}
+ if actual!=Some(expected)||m.decoder_backend.load(Relaxed)!=2{line(report,format!("CASE_SKIP {} wrong format/backend",c.0))?;drop(worker);return Ok(Outcome::Skipped);}
  let mut rtp=VideoRtp::new(W,H);rtp.set_strict_recovery(c.5);rtp.set_max_reorder_grace(c.6);
- let start=Instant::now();let mut next=0u64;let mut seq=1u16;let mut pending:Vec<Arrival>=Vec::new();let mut cnt=Counts::default();let mut last=0;let mut measured_start=0;let mut window_at=WARM;let mut last_present=Instant::now();let total=(WARM+MEASURE)*u64::from(c.2);let mut stopped=false;
+ surface.offline_status(ui,&title,"Waiting for first decoded frame...",0.0)?;
+ line(report,format!("CASE_INIT {} stage=feed",c.0))?;
+ let start=Instant::now();let mut first_frame=false;let mut last_status=Instant::now();let mut next=0u64;let mut seq=1u16;let mut pending:Vec<Arrival>=Vec::new();let mut cnt=Counts::default();let mut last=0;let mut measured_start=0;let mut window_at=WARM;let mut last_present=Instant::now();let total=(WARM+MEASURE)*u64::from(c.2);let mut stopped=false;
  loop{
-  for e in events.poll_iter(){if matches!(e,sdl2::event::Event::Quit{..}|sdl2::event::Event::ControllerButtonDown{button:sdl2::controller::Button::Start,..}|sdl2::event::Event::KeyDown{keycode:Some(sdl2::keyboard::Keycode::Escape),..}){stopped=true;}}
+  if stop_requested(events){stopped=true;}
   if stopped{break;}
   let now=start.elapsed().as_micros()as u64;
   while next<total && next*1_000_000/u64::from(c.2)<=now{
@@ -59,7 +72,22 @@ fn run_case(c:Case,video:&sdl2::VideoSubsystem,events:&mut sdl2::EventPump,repor
   pending.sort_by_key(|a|a.at);let due=pending.iter().take_while(|a|a.at<=now).count().min(32);
   for a in pending.drain(..due){let mut pli=false;let stats=rtp.receive(&worker,a.packet,&mut pli,start.elapsed().as_micros()as u64);cnt.packets+=1;cnt.add(stats,pli);}
   if pending.first().is_none_or(|a|a.at>now){let mut pli=false;let stats=rtp.expire_reorder_grace_if_due(&worker,&mut pli,start.elapsed().as_micros()as u64);cnt.add(stats,pli);}
-  if last_present.elapsed()>=Duration::from_millis(8){surface.claim_pending()?;if surface.has_selected_video(){surface.offline_present()?;last_present=Instant::now();}}
+  if last_present.elapsed()>=Duration::from_millis(8){
+   surface.claim_pending()?;
+   if surface.has_selected_video(){
+    surface.offline_present()?;last_present=Instant::now();
+    if !first_frame{first_frame=true;line(report,format!("FIRST_FRAME {} elapsed_ms={} submitted={} errors={}",c.0,start.elapsed().as_millis(),m.submitted.load(Relaxed),m.decode_errors.load(Relaxed)))?;}
+   }
+  }
+  if last_present.elapsed()>=Duration::from_secs(2)&&last_status.elapsed()>=Duration::from_millis(500){
+   let msg=format!("No new frame | {}s / {}s | submitted={} | errors={} | no picture={}",start.elapsed().as_secs(),WARM+MEASURE,m.submitted.load(Relaxed),m.decode_errors.load(Relaxed),m.no_frame.load(Relaxed));
+   surface.offline_status(ui,&title,&msg,start.elapsed().as_secs_f32()/(WARM+MEASURE)as f32)?;
+   last_status=Instant::now();
+  }
+  if !first_frame && start.elapsed()>=Duration::from_secs(8){
+   line(report,format!("CASE_NO_FRAME {} packets={} submitted={} decode_calls={} no_picture={} errors={} unmatched={} target_miss={} rtp_dropped={} backend={}",c.0,cnt.packets,m.submitted.load(Relaxed),m.decode_calls.load(Relaxed),m.no_frame.load(Relaxed),m.decode_errors.load(Relaxed),m.public_unknown_pts.load(Relaxed),m.public_target_misses.load(Relaxed),cnt.drop,m.decoder_backend.load(Relaxed)))?;
+   drop(worker);return Ok(Outcome::Failed);
+  }
   let seconds=start.elapsed().as_secs();
   if seconds>=window_at{
    let presented=out.presented_unique.load(Relaxed);let unique=presented.saturating_sub(last);last=presented;if window_at==WARM{measured_start=presented;}
@@ -71,13 +99,47 @@ fn run_case(c:Case,video:&sdl2::VideoSubsystem,events:&mut sdl2::EventPump,repor
  }
  let n=out.presented_unique.load(Relaxed).saturating_sub(measured_start);let expected_n=MEASURE*u64::from(c.2);
  line(report,format!("CASE_END {} complete={} measured_presented={} expected_source={} coverage_pct={:.3} submitted={} errors={} rebuilds={} qfull={} unknown_pts={} injected_loss={} rtp_dropped={} pli_flags={} recovery={} logger_dropped={}",c.0,!stopped,n,expected_n,n as f64*100.0/expected_n as f64,m.submitted.load(Relaxed),m.decode_errors.load(Relaxed),m.decoder_rebuilds.load(Relaxed),m.queue_full.load(Relaxed),m.public_unknown_pts.load(Relaxed),cnt.injected,cnt.drop,cnt.pli,m.gv13_recovery_requests.load(Relaxed),crate::logger::dropped()))?;
- drop(worker);surface.detach_direct_video_output();Ok(!stopped)
+ drop(worker);Ok(if stopped{Outcome::Stopped}else if n==0{Outcome::Failed}else{Outcome::Complete})
 }
 pub fn run()->Result<()>{
- let dir=crate::logger::frame_stats_path().parent().context("missing log dir")?.to_path_buf();
- let mut report=std::fs::File::create(dir.join("GV15-offline-report.txt"))?;
- line(&mut report,format!("GV15_OFFLINE build={} cases={} no_network=true latency=assembled_AU_to_SDL_present_not_photon",crate::logger::BUILD_ID,CASES.len()))?;
- let sdl=sdl2::init().map_err(anyhow::Error::msg)?;let video=sdl.video().map_err(anyhow::Error::msg)?;let controller=sdl.game_controller().map_err(anyhow::Error::msg)?;let _controller=(0..controller.num_joysticks().unwrap_or(0)).find_map(|i|controller.open(i).ok());let mut events=sdl.event_pump().map_err(anyhow::Error::msg)?;
- let mut finished=0;for c in CASES.iter().copied(){match run_case(c,&video,&mut events,&mut report){Ok(true)=>finished+=1,Ok(false)=>break,Err(e)=>{line(&mut report,format!("CASE_ERROR {} {e:#}",c.0))?;break;}}}
- line(&mut report,format!("LAB_END finished={finished}/{} complete={} CASE_SKIP_not_eligible=true",CASES.len(),finished==CASES.len()))?;Ok(())
+ let sdl=sdl2::init().map_err(anyhow::Error::msg)?;
+ let video=sdl.video().map_err(anyhow::Error::msg)?;
+ let mut surface=VitaSurface::new(&video)?;
+ let ui=egui::Context::default();
+ surface.offline_status(&ui,"OpenNOW GV15 Offline Lab","Starting laboratory...",0.0)?;
+ if let Err(e)=crate::input::register_vita_controller_mapping(&sdl){crate::log_stream!("LAB_CONTROLLER_MAPPING_ERROR {e}");}
+ let controller=sdl.game_controller().ok();
+ let _controller=controller.as_ref().and_then(crate::input::open_first_controller);
+ let mut events=sdl.event_pump().map_err(anyhow::Error::msg)?;
+ let result=(||->Result<String>{
+  let dir=crate::logger::frame_stats_path().parent().context("missing log dir")?.to_path_buf();
+  let mut report=std::fs::File::create(dir.join("GV15-offline-report.txt"))?;
+  line(&mut report,format!("GV15_OFFLINE build={} cases={} no_network=true latency=assembled_AU_to_SDL_present_not_photon status_present_excluded=true",crate::logger::BUILD_ID,CASES.len()))?;
+  let(mut finished,mut skipped,mut failed,mut stopped)=(0,0,0,false);
+  for (index,c) in CASES.iter().copied().enumerate(){
+   if stop_requested(&mut events){stopped=true;break;}
+   let outcome=run_case(c,index,&mut surface,&ui,&mut events,&mut report);
+   // run_case owns the worker, which is joined before the SDL textures are freed.
+   surface.detach_direct_video_output();
+   let message=match outcome{
+    Ok(Outcome::Complete)=>{finished+=1;continue;}
+    Ok(Outcome::Skipped)=>{skipped+=1;"Unsupported decoder/texture format; case skipped".to_owned()}
+    Ok(Outcome::Failed)=>{failed+=1;"No usable video frames; inspect report".to_owned()}
+    Ok(Outcome::Stopped)=>{stopped=true;break;}
+    Err(e)=>{failed+=1;line(&mut report,format!("CASE_ERROR {} {e:#}",c.0))?;format!("Error: {e:#}")}
+   };
+   surface.offline_status(&ui,&format!("Test {}/{}: {}",index+1,CASES.len(),c.0),&message,(index+1)as f32/CASES.len()as f32)?;
+   let until=Instant::now()+Duration::from_secs(2);
+   while Instant::now()<until{if stop_requested(&mut events){stopped=true;break;}std::thread::sleep(Duration::from_millis(30));}
+   if stopped{break;}
+  }
+  line(&mut report,format!("LAB_END finished={finished}/{} skipped={skipped} failed={failed} stopped={stopped} complete={} CASE_SKIP_not_eligible=true",CASES.len(),finished==CASES.len()))?;
+  Ok(format!("Completed {finished}/{} | skipped {skipped} | failed {failed} | stopped {stopped}",CASES.len()))
+ })();
+ let (title,message)=match &result{Ok(s)=>("Offline lab finished",s.clone()),Err(e)=>{crate::log_stream!("LAB_FATAL {e:#}");("Offline lab error",format!("{e:#}"))}};
+ surface.offline_status(&ui,title,&message,1.0)?;
+ // Keep the result visible even when a controller cannot be opened.
+ let until=Instant::now()+Duration::from_secs(30);
+ while Instant::now()<until{if stop_requested(&mut events){break;}std::thread::sleep(Duration::from_millis(30));}
+ result.map(|_|())
 }

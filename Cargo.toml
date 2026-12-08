@@ -46,7 +46,7 @@ rtc-shared = { git = "https://github.com/Day-OS/rtc.git", branch = "vita" }
 title_id = "GV15LAB01"
 title_name = "OpenNOW GV15 Offline Lab"
 assets = "static"
-vita_mksfoex_flags = ["-s", "APP_VER=00.51"]
+vita_mksfoex_flags = ["-s", "APP_VER=00.52"]
 
 [profile.release]
 # Nothing tuned the release profile before. On armv7 these are typically worth 5-15% for build

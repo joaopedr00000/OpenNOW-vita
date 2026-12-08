@@ -39,13 +39,13 @@ jobs:
           RUSTFLAGS: "-C target-feature=-neon"
         run: |
           cargo vita build vpk --release
-          cp target/armv7-sony-vita-newlibeabihf/release/opennow-vita.vpk OpenNOW-GV15L-0051.vpk
-          unzip -t OpenNOW-GV15L-0051.vpk
-          unzip -p OpenNOW-GV15L-0051.vpk sce_sys/param.sfo | grep -aF GV15LAB01
+          cp target/armv7-sony-vita-newlibeabihf/release/opennow-vita.vpk OpenNOW-GV15L-0052.vpk
+          unzip -t OpenNOW-GV15L-0052.vpk
+          unzip -p OpenNOW-GV15L-0052.vpk sce_sys/param.sfo | grep -aF GV15LAB01
           grep -aF GV15_OFFLINE target/armv7-sony-vita-newlibeabihf/release/opennow-vita.elf >/dev/null
-          sha256sum OpenNOW-GV15L-0051.vpk
+          sha256sum OpenNOW-GV15L-0052.vpk
       - uses: actions/upload-artifact@v4
         with:
-          name: OpenNOW-GV15L-0051
-          path: OpenNOW-GV15L-0051.vpk
+          name: OpenNOW-GV15L-0052
+          path: OpenNOW-GV15L-0052.vpk
           if-no-files-found: error
