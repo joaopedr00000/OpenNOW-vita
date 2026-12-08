@@ -1,8 +1,8 @@
-name: OpenNOW Vita playable 0055
+name: OpenNOW Vita playable 0056
 
 on:
   push:
-    branches: ['test/opennow-playable-0055']
+    branches: ['test/opennow-playable-0056']
 
 permissions:
   contents: read
@@ -26,6 +26,8 @@ jobs:
           /tmp/opennow-b429-timing-test
           rustc --edition=2024 --test src/gfn/input_protocol.rs -o /tmp/opennow-input-test
           /tmp/opennow-input-test
+          rustc --edition=2024 --test src/gv18_policy.rs -o /tmp/opennow-gv18-test
+          /tmp/opennow-gv18-test
           rustc --edition=2024 --test src/gv15_lab.rs -o /tmp/opennow-gv15-test
           /tmp/opennow-gv15-test
       - name: Build experimental VPK (no release)
@@ -39,9 +41,9 @@ jobs:
           unzip -t opennow-vita.vpk
           unzip -p opennow-vita.vpk sce_sys/param.sfo | grep -aF 'OPENNOWT1' >/dev/null
           unzip -p opennow-vita.vpk sce_sys/param.sfo | grep -aF 'OpenNOW Vita' >/dev/null
-          unzip -p opennow-vita.vpk sce_sys/param.sfo | grep -aF '00.55' >/dev/null
-          unzip -p opennow-vita.vpk gv15.txt | grep -F 'GV17-0055' >/dev/null
-          grep -aF 'GV17-0055' target/armv7-sony-vita-newlibeabihf/release/opennow-vita.elf >/dev/null
+          unzip -p opennow-vita.vpk sce_sys/param.sfo | grep -aF '00.56' >/dev/null
+          unzip -p opennow-vita.vpk gv15.txt | grep -F 'GV18-0056' >/dev/null
+          grep -aF 'GV18-0056' target/armv7-sony-vita-newlibeabihf/release/opennow-vita.elf >/dev/null
           unzip -p opennow-vita.vpk eboot.bin > /tmp/opt01-packaged-eboot.bin
           cmp /tmp/opt01-packaged-eboot.bin target/armv7-sony-vita-newlibeabihf/release/opennow-vita.self
           grep -aF 'GV06 requested_backend=' target/armv7-sony-vita-newlibeabihf/release/opennow-vita.elf >/dev/null
@@ -50,7 +52,7 @@ jobs:
           sha256sum opennow-vita.vpk
       - uses: actions/upload-artifact@v4
         with:
-          name: OpenNOW-Vita-0055
+          name: OpenNOW-Vita-0056
           path: opennow-vita.vpk
           retention-days: 30
           if-no-files-found: error

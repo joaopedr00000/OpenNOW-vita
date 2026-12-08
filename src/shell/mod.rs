@@ -501,12 +501,12 @@ pub async fn run(mut app: App) -> Result<()> {
         // Bound the wait so input/UI and teardown remain responsive even if video stalls.
         let live_video = latest_video.is_some() && wake_output.is_some();
         if live_video {
-            let earliest = last_present + Duration::from_millis(10);
+            let earliest = last_present + Duration::from_millis(8);
             if Instant::now() < earliest { tokio::time::sleep(earliest.saturating_duration_since(Instant::now())).await; }
         }
         surface.sync_video_frame(streaming_peer, latest_video.as_ref())?;
         if live_video && let Some(output) = &wake_output {
-            let deadline = (last_present + Duration::from_millis(23)).max(Instant::now());
+            let deadline = (last_present + Duration::from_millis(20)).max(Instant::now());
             while !surface.has_selected_video() && Instant::now() < deadline {
                 // The producer may hold its lock during picture retrieval. Recheck after a
                 // short bounded timeout even when a notify permit has already been consumed.
@@ -518,7 +518,8 @@ pub async fn run(mut app: App) -> Result<()> {
                 surface.claim_pending()?;
             }
         }
-        if !reuse || !live_video || surface.has_selected_video(){
+        let painted=!reuse || !live_video || surface.has_selected_video();
+        if painted{
             surface.draw_scene(latest_video.is_some())?;
             let paint_stats=surface.paint_prepared(&textures_delta,prepare_stats)?;
             last_present=Instant::now();
@@ -555,7 +556,15 @@ pub async fn run(mut app: App) -> Result<()> {
                     }
                 }
             }
-            tokio::task::yield_now().await; continue;
+            // A missing frame must not turn the render core into a busy loop.
+            if !painted {
+                if let Some(output)=&wake_output {
+                    tokio::select!{_=output.frame_ready.notified()=>{},_=tokio::time::sleep(Duration::from_millis(4))=>{}}
+                    // Bound repeated stale notifications as well.
+                    if !output.has_pending(){tokio::time::sleep(Duration::from_millis(1)).await;}
+                }else{tokio::time::sleep(Duration::from_millis(4)).await;}
+            }else{tokio::task::yield_now().await;}
+            continue;
         }
         let frame_deadline = loop_started_at + TARGET_FRAME_TIME;
         let remaining = frame_deadline.saturating_duration_since(Instant::now());

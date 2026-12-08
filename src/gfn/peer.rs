@@ -54,8 +54,8 @@ const DEFAULT_STREAM_HEIGHT: u32 = NATIVE_OUTPUT_HEIGHT;
 // 250ms made keyframe requests pile up on a lossy vita link (#35); 500ms matches OpenNOW desktop
 const PLI_MIN_INTERVAL: Duration = Duration::from_millis(500);
 const QUEUE_FULL_RECOVERY_THRESHOLD: f32 = 5.0;
-const VIDEO_STALL_PLI: Duration = Duration::from_secs(4);
-const VIDEO_STALL_FAIL: Duration = Duration::from_secs(8);
+const VIDEO_STALL_PLI: Duration = Duration::from_secs(2);
+const VIDEO_STALL_FAIL: Duration = Duration::from_secs(15);
 
 
 /// The resolution NVIDIA actually streams at, per the session response.
@@ -574,6 +574,7 @@ async fn run_peer(
     let mut congestion=crate::gv15_lab::Congestion::new(stream_settings.max_bitrate_mbps);
     let mut congestion_ticks=0u32;
     log_stream!("GV15 profile={profile:?} initial_ceiling={} remb_negotiated={remb_negotiated}",stream_settings.max_bitrate_mbps);
+    if !remb_negotiated {log_stream!("GV18 bitrate feedback unavailable: REMB not negotiated; recommendations diagnostic only");}
     let _ = event_tx.send(PeerEvent::LocalAnswer {
         answer_sdp: saved_answer_sdp.clone(),
         nvst_sdp,
@@ -613,7 +614,9 @@ async fn run_peer(
     let mut repeat_last = 0u64;
     let mut encoded_resolution = None;
     let mut video_stall_since: Option<Instant> = None;
-    let mut video_stall_pli_sent = false;
+    let mut video_stall_last_pli:Option<Instant>=None;
+    let mut last_video_rtp:Option<Instant>=None;
+    let mut transport_interrupted=false;
     let mut in_stun: u64 = 0;
     let mut in_dtls: u64 = 0;
     let mut in_media: u64 = 0;
@@ -720,6 +723,8 @@ async fn run_peer(
                 RTCPeerConnectionEvent::OnConnectionStateChangeEvent(state) => match state {
                     RTCPeerConnectionState::Connected => {
                         is_connected.store(true, Ordering::Relaxed);
+                        if transport_interrupted {log_stream!("GV18 transport connected again");video_stall_last_pli=None;}
+                        transport_interrupted=false;
                         log_stream!("peer Connected");
                         let _ = event_tx.send(PeerEvent::Connected);
                     }
@@ -729,6 +734,11 @@ async fn run_peer(
                             "peer connection state: {state}"
                         )));
                         return Ok(());
+                    }
+                    RTCPeerConnectionState::Disconnected => {
+                        transport_interrupted=true;
+                        log_stream!("GV18 transport disconnected; retaining session for transient recovery");
+                        let _=event_tx.send(PeerEvent::Status("Connection interrupted; waiting for recovery".to_owned()));
                     }
                     other => {
                         // stays english, this is just debug status from the peer thread, no locale here
@@ -825,6 +835,7 @@ async fn run_peer(
                 }
                 video_payload_bytes = video_payload_bytes.saturating_add(packet.payload.len() as u64);
                 video_ssrc = Some(packet.header.ssrc);
+                last_video_rtp=Some(Instant::now());
                 let mut keyframe_requested = false;
                 let arrival_us = session_clock.elapsed().as_micros() as u64;
                 let sample_stats =
@@ -1123,32 +1134,23 @@ async fn run_peer(
                     let _ = event_tx.send(PeerEvent::Status(idle));
                 }
 
-                if fps > 0.0 {
-                    video_stall_since = None;
-                    video_stall_pli_sent = false;
+                if fps>0.0 {
+                    if let Some(at)=video_stall_since.take(){log_stream!("GV18 video resumed after {}ms",at.elapsed().as_millis());}
+                    video_stall_last_pli=None;
                 } else if is_connected.load(Ordering::Relaxed) {
-                    let stalled_for = Instant::now().duration_since(
-                        *video_stall_since.get_or_insert_with(Instant::now),
-                    );
-                    if stalled_for >= VIDEO_STALL_FAIL {
-                        let message = "video stall: no decoded frames for 8s".to_owned();
+                    let stalled_for=video_stall_since.get_or_insert_with(Instant::now).elapsed();
+                    let rtp_recent=last_video_rtp.is_some_and(|at|at.elapsed()<VIDEO_STALL_PLI);
+                    if stalled_for>=VIDEO_STALL_FAIL{
+                        let message=if rtp_recent{"video stall: RTP active but no decoded frames for 15s"}else{"video stall: no video RTP / decoded frames for 15s"}.to_owned();
                         log_stream!("{message}");
-                        let _ = event_tx.send(PeerEvent::Disconnected(message));
-                        let _ = pc.close();
+                        let _=event_tx.send(PeerEvent::Disconnected(message));
+                        let _=pc.close();
                         return Ok(());
                     }
-                    if stalled_for >= VIDEO_STALL_PLI && !video_stall_pli_sent {
-                        log_stream!("video stall watchdog: PLI after 4s with no frames");
-                        send_pli_if_needed(
-                            &mut pc,
-                            &mut last_pli_sent,
-                            &mut pli_sent_count,
-                            true,
-                            false,
-                            video_receiver_id,
-                            video_ssrc,
-                        );
-                        video_stall_pli_sent = true;
+                    if stalled_for>=VIDEO_STALL_PLI && rtp_recent && video_stall_last_pli.is_none_or(|at|at.elapsed()>=VIDEO_STALL_PLI){
+                        log_stream!("GV18 video watchdog PLI: RTP active, no decoded frames, stall={}ms",stalled_for.as_millis());
+                        send_pli_if_needed(&mut pc,&mut last_pli_sent,&mut pli_sent_count,true,false,video_receiver_id,video_ssrc);
+                        video_stall_last_pli=Some(Instant::now());
                     }
                 }
                 frames_decoded_last = frames;
