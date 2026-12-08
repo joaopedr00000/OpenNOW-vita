@@ -1,0 +1,83 @@
+use anyhow::{Result,Context,ensure};
+use bytes::Bytes;
+use rtc::rtp::{Header,Packet};
+use std::{sync::{Arc,Mutex,atomic::Ordering::Relaxed},time::{Duration,Instant},io::Write};
+use crate::{gv15_lab::{self,Profile},gfn::rtp::{VideoRtp,VideoSampleStats},shell::surface::VitaSurface,streaming::video::{DecoderConfig,DirectVideoOutput,VideoDecodeWorker,VideoPixelFormat}};
+const W:u32=960;const H:u32=544;const WARM:u64=5;const MEASURE:u64=30;
+#[derive(Clone,Copy,Debug)]enum Link{Clean,Burst,Late,Loss}
+#[derive(Clone,Copy)]struct Case(&'static str,Profile,u32,u32,Link,bool,u64);
+use Profile::{Baseline,Texture,Nv12};use Link::{Clean,Burst,Late,Loss};
+const CASES:&[Case]=&[
+ Case("rgb3_clean",Baseline,60,6,Clean,false,30000),
+ Case("rgb4_clean",Texture,60,6,Clean,false,30000),
+ Case("nv12_4_clean",Nv12,60,6,Clean,false,30000),
+ Case("rgb4_cap12",Texture,60,12,Clean,false,30000),
+ Case("rgb4_burst",Texture,60,6,Burst,false,30000),
+ Case("rgb3_burst",Baseline,60,6,Burst,false,30000),
+ Case("rgb4_late30",Texture,60,6,Late,false,30000),
+ Case("rgb4_late16",Texture,60,6,Late,false,16000),
+ Case("rgb4_loss_relaxed",Texture,60,6,Loss,false,16000),
+ Case("rgb4_loss_strict",Texture,60,6,Loss,true,16000),
+ Case("rgb4_30fps",Texture,30,6,Clean,false,30000),
+ Case("rgb3_clean_repeat",Baseline,60,6,Clean,false,30000)];
+fn read16(raw:&[u8],at:&mut usize)->Result<u16>{let a=raw.get(*at..*at+2).context("truncated fixture")?;*at+=2;Ok(u16::from_le_bytes(a.try_into()?))}
+fn fixture(c:Case)->Result<Vec<Vec<Bytes>>>{
+ let raw:&'static [u8]=match(c.2,c.3){(60,6)=>include_bytes!("../static/offline/60-6.bin"),(60,12)=>include_bytes!("../static/offline/60-12.bin"),(30,6)=>include_bytes!("../static/offline/30-6.bin"),_=>anyhow::bail!("unsupported fixture")};
+ ensure!(raw.len()>=16&&&raw[..8]==b"GV15AU01","bad fixture");let fps=u32::from_le_bytes(raw[8..12].try_into()?);let n=u32::from_le_bytes(raw[12..16].try_into()?);
+ ensure!(fps==c.2&&n==fps*2,"fixture header");let mut at=16;let mut frames=Vec::new();
+ for _ in 0..n{let count=read16(raw,&mut at)?;ensure!(count>0&&count<2048,"packet count");let mut packets=Vec::new();for _ in 0..count{let len=read16(raw,&mut at)?as usize;ensure!(len>0&&len<=1200,"packet size");let data=raw.get(at..at+len).context("truncated packet")?;at+=len;packets.push(Bytes::from_static(data));}frames.push(packets);}
+ ensure!(at==raw.len(),"trailing fixture data");Ok(frames)
+}
+struct Arrival{at:u64,packet:Packet}
+fn pkt(seq:u16,ts:u32,marker:bool,payload:Bytes)->Packet{Packet{header:Header{version:2,padding:false,extension:false,marker,payload_type:96,sequence_number:seq,timestamp:ts,ssrc:1,csrc:Vec::new(),extension_profile:0,extensions:Vec::new(),extensions_padding:0},payload}}
+#[derive(Default)]struct Counts{drop:u64,rescue:u64,expire:u64,pli:u64,packets:u64,injected:u64}
+impl Counts{fn add(&mut self,s:VideoSampleStats,pli:bool){self.drop+=u64::from(s.dropped);self.rescue+=u64::from(s.reorder_rescued);self.expire+=u64::from(s.reorder_expired);self.pli+=u64::from(pli);}}
+fn line(report:&mut std::fs::File,s:String)->Result<()>{writeln!(report,"{s}")?;report.flush()?;crate::log_stream!("{s}");Ok(())}
+fn run_case(c:Case,video:&sdl2::VideoSubsystem,events:&mut sdl2::EventPump,report:&mut std::fs::File)->Result<bool>{
+ gv15_lab::set_offline_profile(c.1);
+ let frames=fixture(c)?;let mut surface=VitaSurface::new(video)?;
+ let out=Arc::new(DirectVideoOutput::new(W,H));let latest=Arc::new(Mutex::new(None));
+ let worker=VideoDecodeWorker::spawn_for_fps(DecoderConfig{decode_width:W,decode_height:H,output_width:W,output_height:H},out.clone(),latest,c.2)?;
+ surface.attach_output(out.clone())?;let actual=out.pixel_format();let expected=if c.1==Nv12{VideoPixelFormat::Nv12}else{VideoPixelFormat::Bgr565};let m=worker.metrics();
+ line(report,format!("CASE_START {} profile={:?} requested={expected:?} actual={actual:?} backend={} fps={} cap={} link={:?} strict={} grace_us={} warmup={WARM} measure={MEASURE}",c.0,c.1,m.decoder_backend.load(Relaxed),c.2,c.3,c.4,c.5,c.6))?;
+ if actual!=Some(expected)||m.decoder_backend.load(Relaxed)!=2{line(report,format!("CASE_SKIP {} wrong format/backend",c.0))?;drop(worker);surface.detach_direct_video_output();return Ok(true);}
+ let mut rtp=VideoRtp::new(W,H);rtp.set_strict_recovery(c.5);rtp.set_max_reorder_grace(c.6);
+ let start=Instant::now();let mut next=0u64;let mut seq=1u16;let mut pending:Vec<Arrival>=Vec::new();let mut cnt=Counts::default();let mut last=0;let mut measured_start=0;let mut window_at=WARM;let mut last_present=Instant::now();let total=(WARM+MEASURE)*u64::from(c.2);let mut stopped=false;
+ loop{
+  for e in events.poll_iter(){if matches!(e,sdl2::event::Event::Quit{..}|sdl2::event::Event::ControllerButtonDown{button:sdl2::controller::Button::Start,..}|sdl2::event::Event::KeyDown{keycode:Some(sdl2::keyboard::Keycode::Escape),..}){stopped=true;}}
+  if stopped{break;}
+  let now=start.elapsed().as_micros()as u64;
+  while next<total && next*1_000_000/u64::from(c.2)<=now{
+   let at=next*1_000_000/u64::from(c.2);let frame=&frames[next as usize%frames.len()];let epoch=next%120;
+   let burst=if matches!(c.4,Burst)&&(30..36).contains(&epoch){(35-epoch)*1_000_000/u64::from(c.2)}else{0};
+   for(i,payload)in frame.iter().enumerate(){let s=seq;seq=seq.wrapping_add(1);
+    if matches!(c.4,Loss)&&epoch==33&&i==1&&frame.len()>2{cnt.injected+=1;continue;}
+    let late=if matches!(c.4,Late)&&epoch==33&&i+1==frame.len(){20_000}else{0};
+    pending.push(Arrival{at:at+burst+late,packet:pkt(s,(next*90_000/u64::from(c.2))as u32,i+1==frame.len(),payload.clone())});
+   }next+=1;
+  }
+  pending.sort_by_key(|a|a.at);let due=pending.iter().take_while(|a|a.at<=now).count().min(32);
+  for a in pending.drain(..due){let mut pli=false;let stats=rtp.receive(&worker,a.packet,&mut pli,start.elapsed().as_micros()as u64);cnt.packets+=1;cnt.add(stats,pli);}
+  if pending.first().is_none_or(|a|a.at>now){let mut pli=false;let stats=rtp.expire_reorder_grace_if_due(&worker,&mut pli,start.elapsed().as_micros()as u64);cnt.add(stats,pli);}
+  if last_present.elapsed()>=Duration::from_millis(8){surface.claim_pending()?;if surface.has_selected_video(){surface.offline_present()?;last_present=Instant::now();}}
+  let seconds=start.elapsed().as_secs();
+  if seconds>=window_at{
+   let presented=out.presented_unique.load(Relaxed);let unique=presented.saturating_sub(last);last=presented;if window_at==WARM{measured_start=presented;}
+   line(report,format!("WINDOW case={} second={} source_total={} unique={} presented_total={} pipeline={} age={} queue={} submit={} get={} select={} present={} interval={} pts_lag={} drop={} rescue={} expire={} pli_flags={} injected={} packets={} errors={} rebuilds={} qfull={} stale={} recovery={} unmatched={} drain_hits={} target_miss={} replaced={}",c.0,window_at-WARM,next,unique,presented,out.lab_pipeline.take(),m.lab_decoder_age.take(),m.lab_queue.take(),m.lab_submit.take(),m.lab_picture.take(),out.lab_select.take(),out.lab_present.take(),out.lab_present_interval.take(),m.lab_pts_distance.take(),cnt.drop,cnt.rescue,cnt.expire,cnt.pli,cnt.injected,cnt.packets,m.decode_errors.load(Relaxed),m.decoder_rebuilds.load(Relaxed),m.queue_full.load(Relaxed),m.gv13_stale_pictures.load(Relaxed),m.gv13_recovery_requests.load(Relaxed),m.public_unknown_pts.load(Relaxed),m.gv10_drain_hits.load(Relaxed),m.public_target_misses.load(Relaxed),out.take_replaced()))?;
+   window_at+=5;
+  }
+  if seconds>=WARM+MEASURE{break;}
+  if due==0{std::thread::sleep(Duration::from_micros(500));}
+ }
+ let n=out.presented_unique.load(Relaxed).saturating_sub(measured_start);let expected_n=MEASURE*u64::from(c.2);
+ line(report,format!("CASE_END {} complete={} measured_presented={} expected_source={} coverage_pct={:.3} submitted={} errors={} rebuilds={} qfull={} unknown_pts={} injected_loss={} rtp_dropped={} pli_flags={} recovery={} logger_dropped={}",c.0,!stopped,n,expected_n,n as f64*100.0/expected_n as f64,m.submitted.load(Relaxed),m.decode_errors.load(Relaxed),m.decoder_rebuilds.load(Relaxed),m.queue_full.load(Relaxed),m.public_unknown_pts.load(Relaxed),cnt.injected,cnt.drop,cnt.pli,m.gv13_recovery_requests.load(Relaxed),crate::logger::dropped()))?;
+ drop(worker);surface.detach_direct_video_output();Ok(!stopped)
+}
+pub fn run()->Result<()>{
+ let dir=crate::logger::frame_stats_path().parent().context("missing log dir")?.to_path_buf();
+ let mut report=std::fs::File::create(dir.join("GV15-offline-report.txt"))?;
+ line(&mut report,format!("GV15_OFFLINE build={} cases={} no_network=true latency=assembled_AU_to_SDL_present_not_photon",crate::logger::BUILD_ID,CASES.len()))?;
+ let sdl=sdl2::init().map_err(anyhow::Error::msg)?;let video=sdl.video().map_err(anyhow::Error::msg)?;let controller=sdl.game_controller().map_err(anyhow::Error::msg)?;let _controller=(0..controller.num_joysticks().unwrap_or(0)).find_map(|i|controller.open(i).ok());let mut events=sdl.event_pump().map_err(anyhow::Error::msg)?;
+ let mut finished=0;for c in CASES.iter().copied(){match run_case(c,&video,&mut events,&mut report){Ok(true)=>finished+=1,Ok(false)=>break,Err(e)=>{line(&mut report,format!("CASE_ERROR {} {e:#}",c.0))?;break;}}}
+ line(&mut report,format!("LAB_END finished={finished}/{} complete={} CASE_SKIP_not_eligible=true",CASES.len(),finished==CASES.len()))?;Ok(())
+}

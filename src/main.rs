@@ -9,6 +9,7 @@ mod input;
 mod jobs;
 mod logger;
 mod gv15_lab;
+mod offline_lab;
 mod safe_memory;
 mod shell;
 mod streaming;
@@ -40,14 +41,7 @@ fn main() -> anyhow::Result<()> {
     let _app_util = safe_memory::AppUtil::initialize()?;
     #[cfg(target_os = "vita")]
     streaming::video::reserve_decoder_cdram();
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-
-    let result = runtime.block_on(async {
-        let app = App::new()?;
-        shell::run(app).await
-    });
+    let result = offline_lab::run();
     logger::shutdown();
     result
 }

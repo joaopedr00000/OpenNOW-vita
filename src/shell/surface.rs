@@ -122,7 +122,9 @@ impl VitaSurface {
     }
 
     fn ensure_direct_video_output(&mut self, streaming: &PeerEngine) -> Result<()> {
-        let output = streaming.direct_video_output();
+        self.attach_output(streaming.direct_video_output())
+    }
+    pub(crate) fn attach_output(&mut self,output:Arc<DirectVideoOutput>)->Result<()> {
         let output_is_current = self
             .direct_video_output
             .as_ref()
@@ -153,8 +155,8 @@ impl VitaSurface {
             (0..texture_count).map(|_|create_one()).collect()
         };
         // B437 stable RGB565 baseline. Keep direct NV12 available as an A/B test.
-        let prefer_nv12=profile==crate::gv15_lab::Profile::Nv12 || std::path::Path::new("ux0:/data/opennow/gv12-nv12").exists();
-        let force_rgb565 = !force_iyuv && (!prefer_nv12 || std::path::Path::new("ux0:/data/opennow/rgb565-video").exists());
+        let prefer_nv12=profile==crate::gv15_lab::Profile::Nv12;
+        let force_rgb565 = !force_iyuv && !prefer_nv12;
         crate::log_stream!("GV12 image_profile={} force_iyuv={force_iyuv}",if force_rgb565{"stable_bgr565"}else{"legacy_format_selection"});
         let want_32_bit = !force_rgb565 && crate::gfn::stream_prefs::color_depth()
             == crate::gfn::stream_prefs::ColorDepth::ThirtyTwoBit;
@@ -257,7 +259,7 @@ impl VitaSurface {
         Ok(())
     }
 
-    fn detach_direct_video_output(&mut self) {
+    pub(crate) fn detach_direct_video_output(&mut self) {
         if let Some(output) = self.direct_video_output.take() {
             output.clear_targets();
         }
@@ -291,6 +293,14 @@ impl VitaSurface {
         Ok(())
     }
 
+    pub(crate) fn offline_present(&mut self)->Result<()> {
+        self.draw_scene(true)?;self.canvas.present();
+        if let Some((published,au))=self.selected_timing.take() && let Some(output)=&self.direct_video_output{
+            output.finish_present();let now=std::time::Instant::now();output.presented_unique.fetch_add(1,Ordering::Relaxed);
+            if let Some(old)=self.last_unique_present.replace(now){output.lab_present_interval.record(now.saturating_duration_since(old));}
+            output.lab_present.record(published.elapsed());if let Some(at)=au{output.lab_pipeline.record(at.elapsed());}
+        } Ok(())
+    }
     pub fn prepare_egui(&mut self,pixels_per_point:f32,primitives:&[egui::ClippedPrimitive],delta:&egui::TexturesDelta)->PaintStats {
         self.egui_painter.prepare(&mut self.canvas,[WIDTH,HEIGHT],pixels_per_point,primitives,delta)
     }

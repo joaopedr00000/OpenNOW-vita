@@ -68,6 +68,7 @@ pub struct VideoDecodeWorker {
     generation: Arc<AtomicU64>,
     metrics: Arc<VideoMetrics>,
     preferred_fps: u32,
+    join:Option<std::thread::JoinHandle<()>>,
     /// decode_errors already reported to the RTP side via take_decode_failure.
     acked_decode_errors: AtomicU64,
 }
@@ -79,7 +80,9 @@ impl VideoDecodeWorker {
         direct_output: Arc<DirectVideoOutput>,
         latest_frame: Arc<Mutex<Option<(u64, DecodedFrame)>>>,
     ) -> Result<Self> {
-        let preferred_fps = crate::gfn::stream_prefs::fps_value();
+        Self::spawn_for_fps(config,direct_output,latest_frame,crate::gfn::stream_prefs::fps_value())
+    }
+    pub(crate) fn spawn_for_fps(config:DecoderConfig,direct_output:Arc<DirectVideoOutput>,latest_frame:Arc<Mutex<Option<(u64,DecodedFrame)>>>,preferred_fps:u32)->Result<Self>{
         let decoder =
             HwVideoDecoder::new(config).context("failed to create hardware H264 decoder")?;
         direct_output.decoder_ready.store(true, Ordering::Release);
@@ -93,7 +96,7 @@ impl VideoDecodeWorker {
         metrics.decoder_rebuilds.fetch_add(1, Ordering::Relaxed);
         let worker_metrics = Arc::clone(&metrics);
 
-        std::thread::Builder::new()
+        let join=std::thread::Builder::new()
             .name("opennow-vita-video-decode".to_owned())
             .spawn(move || {
                 crate::thread_affinity::pin_current_thread(
@@ -127,6 +130,7 @@ impl VideoDecodeWorker {
             generation,
             metrics,
             preferred_fps,
+            join:Some(join),
             acked_decode_errors: AtomicU64::new(0),
         })
     }
@@ -182,6 +186,7 @@ impl VideoDecodeWorker {
 impl Drop for VideoDecodeWorker {
     fn drop(&mut self) {
         let _ = self.commands.send(DecoderCommand::Stop);
+        if let Some(join)=self.join.take(){let _=join.join();}
     }
 }
 
@@ -197,7 +202,7 @@ fn run_decode_loop(
     metrics: Arc<VideoMetrics>,
 ) {
     let mut decoder = Some(initial_decoder);
-    metrics.au_normalization_disabled.store(std::path::Path::new("ux0:/data/opennow/original-au").exists(), Ordering::Relaxed);
+    metrics.au_normalization_disabled.store(false, Ordering::Relaxed);
     crate::log_stream!("GV02 au_normalization={} ", !metrics.au_normalization_disabled.load(Ordering::Relaxed));
     let mut frame_id: u64 = 0;
     let mut public=public_scheduler::Scheduler::default();

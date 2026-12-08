@@ -2,7 +2,7 @@
 unsafe extern "C" {}
 
 mod egui_painter;
-mod surface;
+pub(crate) mod surface;
 
 use crate::app::ui::build_ui;
 use crate::app::{App, AppState};

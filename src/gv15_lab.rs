@@ -12,7 +12,10 @@ impl Profile{
     pub fn texture(self)->bool{matches!(self,Self::Texture|Self::Combined|Self::Nv12)}
     pub fn audio(self)->bool{matches!(self,Self::Audio|Self::Combined)}
 }
+static OFFLINE:std::sync::atomic::AtomicU8=std::sync::atomic::AtomicU8::new(0);
+pub fn set_offline_profile(p:Profile){OFFLINE.store(match p{Profile::Baseline=>1,Profile::Texture=>2,Profile::Nv12=>3,_=>1},std::sync::atomic::Ordering::Release);}
 pub fn profile()->Profile{
+    match OFFLINE.load(std::sync::atomic::Ordering::Acquire){1=>return Profile::Baseline,2=>return Profile::Texture,3=>return Profile::Nv12,_=>{}}
     static PROFILE:OnceLock<Profile>=OnceLock::new();
     *PROFILE.get_or_init(||std::fs::read_to_string("ux0:/data/opennow/gv15-profile.txt").ok().and_then(|s|Profile::parse(&s)).unwrap_or(Profile::Combined))
 }
