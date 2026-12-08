@@ -13,9 +13,50 @@ pub(super) struct Scheduler {
     last_output_seq:u64,
     bad_output_run:u8,
     blocked_generation:Option<u64>,
+    last_probe_seq:u64,
+    old_pts_floor:u64,
 }
 impl Scheduler {
     pub(super) fn reset(&mut self) {let disabled=self.pull_disabled;*self=Self::default();self.pull_disabled=disabled;}
+    // Old output can still arrive after an IDR: discard it, never relabel it.
+    fn reset_reused(&mut self){
+        let clock=std::mem::take(&mut self.clock);
+        let floor=self.last_pts.max(self.old_pts_floor);
+        self.reset();self.clock=clock;self.old_pts_floor=floor;self.last_pts=floor;
+    }
+    pub(super) fn idle_delay(&self,decoder:&Option<HwVideoDecoder>)->Option<Duration>{
+        let age=self.last_submit?.elapsed().as_micros()as u64;
+        if self.blocked_generation.is_some(){return None;}
+        timing::gv16_probe_delay_us(crate::gv15_lab::probe_us(),age,self.seq,self.last_probe_seq,!self.pending.is_empty(),decoder.as_ref().is_some_and(|d|d.backend_id()==2)).map(Duration::from_micros)
+    }
+    pub(super) fn idle_probe(&mut self,decoder:&mut Option<HwVideoDecoder>,generation:&AtomicU64,latest:&Mutex<Option<(u64,DecodedFrame)>>,frame_id:&mut u64,output:&DirectVideoOutput,queue:&Receiver<QueuedAccessUnit>,m:&VideoMetrics){
+        let Some(current)=self.generation else{return;};
+        if self.last_probe_seq==self.seq{return;}
+        self.last_probe_seq=self.seq;
+        if generation.load(Ordering::Acquire)!=current || !queue.is_empty() || self.last_submit.is_none_or(|t|t.elapsed().as_micros()>=10_000) || self.pending.is_empty(){return;}
+        let Some(target)=output.try_lock_decode_target()else{return;};
+        if !queue.is_empty()||generation.load(Ordering::Acquire)!=current{return;}
+        let Some(d)=decoder.as_mut()else{return;};
+        if d.backend_id()!=2{return;}
+        m.gv16_probe_calls.fetch_add(1,Ordering::Relaxed);
+        let at=Instant::now();
+        let result=catch_unwind(AssertUnwindSafe(||d.get_picture(target.target(),target.format())));
+        m.lab_picture.record(at.elapsed());
+        if generation.load(Ordering::Acquire)!=current{return;}
+        match result{
+            Ok(Ok(Some(id)))=>{
+                if id>self.old_pts_floor && id>self.last_output && self.pending.iter().any(|x|x.0==id){
+                    m.gv16_probe_hits.fetch_add(1,Ordering::Relaxed);
+                    self.publish(id,target,latest,frame_id,m,generation,current);
+                }else if id>self.old_pts_floor{
+                    m.gv16_probe_unmatched.fetch_add(1,Ordering::Relaxed);
+                }
+            }
+            Ok(Ok(None))=>{},
+            Ok(Err(e))=>{drop(target);self.fault(decoder,m,&format!("GV16 idle get: {e:#}"));}
+            Err(_)=>{drop(target);self.fault(decoder,m,"GV16 idle get panic");}
+        }
+    }
     fn fault(&mut self,decoder:&mut Option<HwVideoDecoder>,m:&VideoMetrics,reason:&str) {
         crate::log_stream!("GV09 decoder recovery: {reason}");
         m.decode_errors.fetch_add(1,Ordering::Relaxed);
@@ -25,9 +66,14 @@ impl Scheduler {
     fn request_resync(&mut self,decoder:&mut Option<HwVideoDecoder>,output:&DirectVideoOutput,m:&VideoMetrics,generation:&AtomicU64,current:u64,reason:&str){
         if generation.load(Ordering::Acquire)!=current{return;}
         output.discard_pending();
-        m.decoder_backend.store(0,Ordering::Release);
-        *decoder=None;
-        self.reset();self.blocked_generation=Some(current);
+        if crate::gv15_lab::reuse_decoder() && decoder.as_ref().is_some_and(|d|d.backend_id()==2){
+            self.reset_reused();
+        }else{
+            m.decoder_backend.store(0,Ordering::Release);
+            *decoder=None;
+            self.reset();
+        }
+        self.blocked_generation=Some(current);
         m.gv13_recovery_requests.fetch_add(1,Ordering::Release);
         crate::log_stream!("GV13 freshness recovery generation={current} reason={reason}");
     }
@@ -40,8 +86,17 @@ impl Scheduler {
         let current=au.generation;
         if generation.load(Ordering::Acquire)!=current{return;}
         if self.blocked_generation==Some(current){m.gv13_blocked_aus.fetch_add(1,Ordering::Relaxed);return;}
-        if self.blocked_generation.is_some(){self.reset();}
-        if self.generation.is_some_and(|g|g!=current){*decoder=None;m.decoder_backend.store(0,Ordering::Release);self.reset();output.discard_pending();}
+        let changed=self.blocked_generation.is_some() || self.generation.is_some_and(|g|g!=current);
+        if changed{
+            if !au.clean_idr{return;}
+            if crate::gv15_lab::reuse_decoder() && decoder.as_ref().is_some_and(|d|d.backend_id()==2){
+                self.reset_reused();m.gv16_reused.fetch_add(1,Ordering::Relaxed);
+                crate::log_stream!("GV16 reuse decoder generation={current} old_pts_floor={}",self.old_pts_floor);
+            }else{
+                *decoder=None;m.decoder_backend.store(0,Ordering::Release);self.reset();
+            }
+            output.discard_pending();
+        }
         if au.enqueued_at.elapsed().as_micros() as u64>timing::GV13_MAX_QUEUE_AGE_US{
             m.gv13_stale_queue.fetch_add(1,Ordering::Relaxed);
             self.request_resync(decoder,output,m,generation,current,"old compressed queue");return;
@@ -203,6 +258,7 @@ impl Scheduler {
         }
     }
     fn publish(&mut self,id:u64,target:super::super::DirectVideoTargetGuard<'_>,latest:&Mutex<Option<(u64,DecodedFrame)>>,frame_id:&mut u64,m:&VideoMetrics,generation:&AtomicU64,current:u64){
+        if id<=self.old_pts_floor && self.old_pts_floor!=0{return;}
         let Some(i)=self.pending.iter().position(|x|x.0==id)else{m.public_unknown_pts.fetch_add(1,Ordering::Relaxed);m.lab_unmatched.fetch_add(1,Ordering::Relaxed);self.bad_output_run=self.bad_output_run.saturating_add(1);return;};
         let (_,enqueued,submitted,ordinal)=self.pending.remove(i).unwrap();
         if id<=self.last_output || generation.load(Ordering::Acquire)!=current{return;}

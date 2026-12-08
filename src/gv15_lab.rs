@@ -50,3 +50,16 @@ pub fn median_probe(samples:&mut [u32])->Option<u32>{
     #[test]fn stress_and_cooldown(){let mut c=Congestion::new(8);c.observe(Some(130),3.0,0.0,0.0);for _ in 0..2{assert_eq!(c.observe(Some(230),20.0,5.0,0.0),None);}assert_eq!(c.observe(Some(230),20.0,5.0,0.0),Some(7));for _ in 0..11{assert_eq!(c.observe(Some(230),20.0,5.0,0.0),None);}assert_eq!(c.observe(Some(230),20.0,5.0,0.0),Some(6));}
     #[test]fn median_rejects_single_success(){assert_eq!(median_probe(&mut [20]),None);assert_eq!(median_probe(&mut [132,500,130]),Some(132));assert_eq!(median_probe(&mut [20,24]),Some(22));}
 }
+
+ // GV16 offline-only policy. Set only between cases, after joining previous worker.
+ static LAB_TEXTURES:std::sync::atomic::AtomicU8=std::sync::atomic::AtomicU8::new(0);
+ static LAB_PROBE_US:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+ static LAB_REUSE:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
+ pub fn set_gv16(textures:u8,probe_us:u64,reuse:bool){
+     use std::sync::atomic::Ordering::Release;
+     LAB_TEXTURES.store(textures,Release);LAB_PROBE_US.store(probe_us,Release);LAB_REUSE.store(reuse,Release);
+ }
+ pub fn texture_count(default:usize)->usize{let n=LAB_TEXTURES.load(std::sync::atomic::Ordering::Acquire);if (2..=4).contains(&n){n as usize}else{default}}
+ pub fn texture_guard()->bool{texture_count(if profile().texture(){4}else{3})>=4}
+ pub fn probe_us()->u64{LAB_PROBE_US.load(std::sync::atomic::Ordering::Acquire)}
+ pub fn reuse_decoder()->bool{LAB_REUSE.load(std::sync::atomic::Ordering::Acquire)}

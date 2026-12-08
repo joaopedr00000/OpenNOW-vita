@@ -5,21 +5,21 @@ use std::{sync::{Arc,Mutex,atomic::Ordering::Relaxed},time::{Duration,Instant},i
 use crate::{gv15_lab::{self,Profile},gfn::rtp::{VideoRtp,VideoSampleStats},shell::surface::VitaSurface,streaming::video::{DecoderConfig,DirectVideoOutput,VideoDecodeWorker,VideoPixelFormat}};
 const W:u32=960;const H:u32=544;const WARM:u64=5;const MEASURE:u64=30;
 #[derive(Clone,Copy,Debug)]enum Link{Clean,Burst,Late,Loss}
-#[derive(Clone,Copy)]struct Case(&'static str,Profile,u32,u32,Link,bool,u64);
+#[derive(Clone,Copy)]struct Case(&'static str,Profile,u32,u32,Link,bool,u64,u8,u64,bool);
 use Profile::{Baseline,Texture,Nv12};use Link::{Clean,Burst,Late,Loss};
 const CASES:&[Case]=&[
- Case("rgb3_clean",Baseline,60,6,Clean,false,30000),
- Case("rgb4_clean",Texture,60,6,Clean,false,30000),
- Case("nv12_4_clean",Nv12,60,6,Clean,false,30000),
- Case("rgb4_cap12",Texture,60,12,Clean,false,30000),
- Case("rgb4_burst",Texture,60,6,Burst,false,30000),
- Case("rgb3_burst",Baseline,60,6,Burst,false,30000),
- Case("rgb4_late30",Texture,60,6,Late,false,30000),
- Case("rgb4_late16",Texture,60,6,Late,false,16000),
- Case("rgb4_loss_relaxed",Texture,60,6,Loss,false,16000),
- Case("rgb4_loss_strict",Texture,60,6,Loss,true,16000),
- Case("rgb4_30fps",Texture,30,6,Clean,false,30000),
- Case("rgb3_clean_repeat",Baseline,60,6,Clean,false,30000)];
+ Case("rgb3_control",Baseline,60,6,Clean,false,30000,3,0,false),
+ Case("nv12_4_control",Nv12,60,6,Clean,false,30000,4,0,false),
+ Case("nv12_3_control",Nv12,60,6,Clean,false,30000,3,0,false),
+ Case("nv12_3_probe2",Nv12,60,6,Clean,false,30000,3,2000,true),
+ Case("nv12_3_probe5",Nv12,60,6,Clean,false,30000,3,5000,true),
+ Case("nv12_4_probe5",Nv12,60,6,Clean,false,30000,4,5000,true),
+ Case("nv12_2_probe5",Nv12,60,6,Clean,false,30000,2,5000,true),
+ Case("nv12_3_burst",Nv12,60,6,Burst,false,30000,3,5000,true),
+ Case("rgb4_strict_reuse",Texture,60,6,Loss,true,16000,4,0,true),
+ Case("nv12_3_strict_reuse",Nv12,60,6,Loss,true,16000,3,0,true),
+ Case("nv12_3_strict_probe",Nv12,60,6,Loss,true,16000,3,5000,true),
+ Case("nv12_3_probe_repeat",Nv12,60,6,Clean,false,30000,3,5000,true)];
 fn read16(raw:&[u8],at:&mut usize)->Result<u16>{let a=raw.get(*at..*at+2).context("truncated fixture")?;*at+=2;Ok(u16::from_le_bytes(a.try_into()?))}
 fn fixture(c:Case)->Result<Vec<Vec<Bytes>>>{
  let raw:&'static [u8]=match(c.2,c.3){(60,6)=>include_bytes!("../static/offline/60-6.bin"),(60,12)=>include_bytes!("../static/offline/60-12.bin"),(30,6)=>include_bytes!("../static/offline/30-6.bin"),_=>anyhow::bail!("unsupported fixture")};
@@ -39,6 +39,7 @@ fn stop_requested(events:&mut sdl2::EventPump)->bool{
 }
 fn run_case(c:Case,index:usize,surface:&mut VitaSurface,ui:&egui::Context,events:&mut sdl2::EventPump,report:&mut std::fs::File)->Result<Outcome>{
  gv15_lab::set_offline_profile(c.1);
+ gv15_lab::set_gv16(c.7,c.8,c.9);
  let title=format!("Test {}/{}: {}",index+1,CASES.len(),c.0);
  surface.offline_status(ui,&title,"Loading synthetic video...",0.0)?;
  line(report,format!("CASE_INIT {} stage=fixture",c.0))?;
@@ -50,12 +51,13 @@ fn run_case(c:Case,index:usize,surface:&mut VitaSurface,ui:&egui::Context,events
  surface.offline_status(ui,&title,"Allocating video textures...",0.0)?;
  line(report,format!("CASE_INIT {} stage=textures",c.0))?;
  surface.attach_output(out.clone())?;let actual=out.pixel_format();let expected=if c.1==Nv12{VideoPixelFormat::Nv12}else{VideoPixelFormat::Bgr565};let m=worker.metrics();
+ line(report,format!("GV16_POLICY {} textures={} idle_probe_us={} reuse_decoder={}",c.0,c.7,c.8,c.9))?;
  line(report,format!("CASE_START {} profile={:?} requested={expected:?} actual={actual:?} backend={} fps={} cap={} link={:?} strict={} grace_us={} warmup={WARM} measure={MEASURE}",c.0,c.1,m.decoder_backend.load(Relaxed),c.2,c.3,c.4,c.5,c.6))?;
  if actual!=Some(expected)||m.decoder_backend.load(Relaxed)!=2{line(report,format!("CASE_SKIP {} wrong format/backend",c.0))?;drop(worker);return Ok(Outcome::Skipped);}
  let mut rtp=VideoRtp::new(W,H);rtp.set_strict_recovery(c.5);rtp.set_max_reorder_grace(c.6);
  surface.offline_status(ui,&title,"Waiting for first decoded frame...",0.0)?;
  line(report,format!("CASE_INIT {} stage=feed",c.0))?;
- let start=Instant::now();let mut first_frame=false;let mut last_status=Instant::now();let mut next=0u64;let mut seq=1u16;let mut pending:Vec<Arrival>=Vec::new();let mut cnt=Counts::default();let mut last=0;let mut measured_start=0;let mut window_at=WARM;let mut last_present=Instant::now();let total=(WARM+MEASURE)*u64::from(c.2);let mut stopped=false;
+ let start=Instant::now();let mut first_frame=false;let mut last_status=Instant::now();let mut next=0u64;let mut seq=1u16;let mut pending:Vec<Arrival>=Vec::new();let mut cnt=Counts::default();let mut last=0;let mut measured_start=0;let mut measured_under15=0;let mut window_at=WARM;let mut last_present=Instant::now();let total=(WARM+MEASURE)*u64::from(c.2);let mut stopped=false;
  loop{
   if stop_requested(events){stopped=true;}
   if stopped{break;}
@@ -90,7 +92,8 @@ fn run_case(c:Case,index:usize,surface:&mut VitaSurface,ui:&egui::Context,events
   }
   let seconds=start.elapsed().as_secs();
   if seconds>=window_at{
-   let presented=out.presented_unique.load(Relaxed);let unique=presented.saturating_sub(last);last=presented;if window_at==WARM{measured_start=presented;}
+   let presented=out.presented_unique.load(Relaxed);let unique=presented.saturating_sub(last);last=presented;if window_at==WARM{measured_start=presented;measured_under15=out.gv16_under15.load(Relaxed);}
+   line(report,format!("GV16_WINDOW case={} second={} under15_total={} probe_calls={} probe_hits={} probe_unmatched={} decoder_reused={}",c.0,window_at-WARM,out.gv16_under15.load(Relaxed),m.gv16_probe_calls.load(Relaxed),m.gv16_probe_hits.load(Relaxed),m.gv16_probe_unmatched.load(Relaxed),m.gv16_reused.load(Relaxed)))?;
    line(report,format!("WINDOW case={} second={} source_total={} unique={} presented_total={} pipeline={} age={} queue={} submit={} get={} select={} present={} interval={} pts_lag={} drop={} rescue={} expire={} pli_flags={} injected={} packets={} errors={} rebuilds={} qfull={} stale={} recovery={} unmatched={} drain_hits={} target_miss={} replaced={}",c.0,window_at-WARM,next,unique,presented,out.lab_pipeline.take(),m.lab_decoder_age.take(),m.lab_queue.take(),m.lab_submit.take(),m.lab_picture.take(),out.lab_select.take(),out.lab_present.take(),out.lab_present_interval.take(),m.lab_pts_distance.take(),cnt.drop,cnt.rescue,cnt.expire,cnt.pli,cnt.injected,cnt.packets,m.decode_errors.load(Relaxed),m.decoder_rebuilds.load(Relaxed),m.queue_full.load(Relaxed),m.gv13_stale_pictures.load(Relaxed),m.gv13_recovery_requests.load(Relaxed),m.public_unknown_pts.load(Relaxed),m.gv10_drain_hits.load(Relaxed),m.public_target_misses.load(Relaxed),out.take_replaced()))?;
    window_at+=5;
   }
@@ -98,6 +101,8 @@ fn run_case(c:Case,index:usize,surface:&mut VitaSurface,ui:&egui::Context,events
   if due==0{std::thread::sleep(Duration::from_micros(500));}
  }
  let n=out.presented_unique.load(Relaxed).saturating_sub(measured_start);let expected_n=MEASURE*u64::from(c.2);
+ let fast=out.gv16_under15.load(Relaxed).saturating_sub(measured_under15);
+ line(report,format!("GV16_RESULT {} under15={} measured_presented={} under15_pct={:.3} probe_calls={} probe_hits={} probe_unmatched={} decoder_reused={}",c.0,fast,n,100.0*fast as f64/n.max(1)as f64,m.gv16_probe_calls.load(Relaxed),m.gv16_probe_hits.load(Relaxed),m.gv16_probe_unmatched.load(Relaxed),m.gv16_reused.load(Relaxed)))?;
  line(report,format!("CASE_END {} complete={} measured_presented={} expected_source={} coverage_pct={:.3} submitted={} errors={} rebuilds={} qfull={} unknown_pts={} injected_loss={} rtp_dropped={} pli_flags={} recovery={} logger_dropped={}",c.0,!stopped,n,expected_n,n as f64*100.0/expected_n as f64,m.submitted.load(Relaxed),m.decode_errors.load(Relaxed),m.decoder_rebuilds.load(Relaxed),m.queue_full.load(Relaxed),m.public_unknown_pts.load(Relaxed),cnt.injected,cnt.drop,cnt.pli,m.gv13_recovery_requests.load(Relaxed),crate::logger::dropped()))?;
  drop(worker);Ok(if stopped{Outcome::Stopped}else if n==0{Outcome::Failed}else{Outcome::Complete})
 }
@@ -106,15 +111,15 @@ pub fn run()->Result<()>{
  let video=sdl.video().map_err(anyhow::Error::msg)?;
  let mut surface=VitaSurface::new(&video)?;
  let ui=egui::Context::default();
- surface.offline_status(&ui,"OpenNOW GV15 Offline Lab","Starting laboratory...",0.0)?;
+ surface.offline_status(&ui,"OpenNOW GV16 Ultra Low Latency Lab","Starting laboratory...",0.0)?;
  if let Err(e)=crate::input::register_vita_controller_mapping(&sdl){crate::log_stream!("LAB_CONTROLLER_MAPPING_ERROR {e}");}
  let controller=sdl.game_controller().ok();
  let _controller=controller.as_ref().and_then(crate::input::open_first_controller);
  let mut events=sdl.event_pump().map_err(anyhow::Error::msg)?;
  let result=(||->Result<String>{
   let dir=crate::logger::frame_stats_path().parent().context("missing log dir")?.to_path_buf();
-  let mut report=std::fs::File::create(dir.join("GV15-offline-report.txt"))?;
-  line(&mut report,format!("GV15_OFFLINE build={} cases={} no_network=true latency=assembled_AU_to_SDL_present_not_photon status_present_excluded=true",crate::logger::BUILD_ID,CASES.len()))?;
+  let mut report=std::fs::File::create(dir.join("GV16-offline-report.txt"))?;
+  line(&mut report,format!("GV16_OFFLINE build={} cases={} no_network=true latency=assembled_AU_to_SDL_present_not_photon status_present_excluded=true",crate::logger::BUILD_ID,CASES.len()))?;
   let(mut finished,mut skipped,mut failed,mut stopped)=(0,0,0,false);
   for (index,c) in CASES.iter().copied().enumerate(){
    if stop_requested(&mut events){stopped=true;break;}

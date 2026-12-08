@@ -207,6 +207,7 @@ fn run_decode_loop(
     let mut frame_id: u64 = 0;
     let mut public=public_scheduler::Scheduler::default();
     loop {
+        let idle=public.idle_delay(&decoder).map(after).unwrap_or_else(never);
         select_biased! {
             recv(commands) -> command => match command {
                 Ok(DecoderCommand::Reset) => {
@@ -218,6 +219,9 @@ fn run_decode_loop(
             recv(access_units) -> access_unit => {
                 let Ok(access_unit)=access_unit else {break};
                 public.process(&mut decoder,config,&generation,&latest_frame,&mut frame_id,access_unit,&direct_output,&access_units,&metrics);
+            },
+            recv(idle) -> _ => {
+                public.idle_probe(&mut decoder,&generation,&latest_frame,&mut frame_id,&direct_output,&access_units,&metrics);
             }
         }
     }

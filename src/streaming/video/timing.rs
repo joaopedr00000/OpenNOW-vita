@@ -530,3 +530,20 @@ mod gv13_tests {
         assert!(GV13_MAX_PICTURE_AGE_US<GV13_MAX_QUEUE_AGE_US);
     }
 }
+
+ // One bounded idle GET per submitted AU, never delay a queued AU to probe.
+ pub(crate) fn gv16_probe_delay_us(delay:u64,age:u64,seq:u64,probed:u64,pending:bool,internal:bool)->Option<u64>{
+     if delay==0 || seq==0 || seq==probed || !pending || !internal || age>=10_000{return None;}
+     Some(delay.saturating_sub(age))
+ }
+ #[cfg(test)]mod gv16_tests{
+     use super::*;
+     #[test]fn probe_once_inside_budget(){
+         assert_eq!(gv16_probe_delay_us(5_000,3_000,1,0,true,true),Some(2_000));
+         assert_eq!(gv16_probe_delay_us(2_000,3_000,1,0,true,true),Some(0));
+         assert_eq!(gv16_probe_delay_us(2_000,3_000,1,1,true,true),None);
+         assert_eq!(gv16_probe_delay_us(2_000,10_000,1,0,true,true),None);
+         assert_eq!(gv16_probe_delay_us(2_000,1_000,1,0,false,true),None);
+         assert_eq!(gv16_probe_delay_us(2_000,1_000,1,0,true,false),None);
+     }
+ }

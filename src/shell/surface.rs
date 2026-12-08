@@ -144,7 +144,7 @@ impl VitaSurface {
         let force_iyuv = self.force_iyuv;
         let mut format = VideoPixelFormat::Bgr565;
         let profile=crate::gv15_lab::profile();
-        let texture_count=if profile.texture(){VIDEO_TEXTURE_COUNT+1}else{VIDEO_TEXTURE_COUNT};
+        let texture_count=crate::gv15_lab::texture_count(if profile.texture(){VIDEO_TEXTURE_COUNT+1}else{VIDEO_TEXTURE_COUNT});
         let create_targets = |pixel_format: PixelFormatEnum| -> Result<Vec<Texture>> {
             let create_one = || {
                 self.canvas
@@ -245,7 +245,7 @@ impl VitaSurface {
             targets = record_targets(&mut textures)?;
         }
         crate::log_stream!("GV03 texture_format={format:?} dimensions={width}x{height} pitch={} capacity={}",targets[0].pitch,targets[0].capacity);
-        crate::log_stream!("GV15 texture_count={texture_count} extra_present_guard={} actual_format={format:?}",profile.texture());
+        crate::log_stream!("GV15 texture_count={texture_count} extra_present_guard={} actual_format={format:?}",crate::gv15_lab::texture_guard());
         output.set_pixel_format(format);
         output.set_targets(targets);
         self.video_textures = Some(textures);
@@ -305,7 +305,7 @@ impl VitaSurface {
             egui::CentralPanel::default().show(ctx,|ui|{
                 ui.add_space(105.0);
                 ui.vertical_centered(|ui|{
-                    ui.heading(egui::RichText::new("OpenNOW / GV15L").size(34.0));
+                    ui.heading(egui::RichText::new("OpenNOW / GV16L").size(34.0));
                     ui.add_space(24.0);
                     ui.label(egui::RichText::new(title).size(25.0));
                     ui.add_space(16.0);
@@ -313,7 +313,7 @@ impl VitaSurface {
                     ui.add_space(24.0);
                     ui.add(egui::ProgressBar::new(progress.clamp(0.0,1.0)).desired_width(600.0));
                     ui.add_space(20.0);
-                    ui.label("START: stop / Logs: ux0:/data/opennow/logs/gv15-offline/");
+                    ui.label("START: stop / Logs: ux0:/data/opennow/logs/gv16-offline/");
                 });
             });
         });
@@ -333,7 +333,7 @@ impl VitaSurface {
         if let Some((published,au))=self.selected_timing.take() && let Some(output)=&self.direct_video_output{
             output.finish_present();let now=std::time::Instant::now();output.presented_unique.fetch_add(1,Ordering::Relaxed);
             if let Some(old)=self.last_unique_present.replace(now){output.lab_present_interval.record(now.saturating_duration_since(old));}
-            output.lab_present.record(published.elapsed());if let Some(at)=au{output.lab_pipeline.record(at.elapsed());}
+            output.lab_present.record(published.elapsed());if let Some(at)=au{let elapsed=at.elapsed();output.lab_pipeline.record(elapsed);if elapsed.as_micros()<15_000{output.gv16_under15.fetch_add(1,Ordering::Relaxed);}}
         } Ok(())
     }
     pub fn prepare_egui(&mut self,pixels_per_point:f32,primitives:&[egui::ClippedPrimitive],delta:&egui::TexturesDelta)->PaintStats {

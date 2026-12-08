@@ -102,6 +102,7 @@ pub struct DirectVideoOutput {
     pub frame_ready: tokio::sync::Notify,
     pub lab_profile: AtomicU8,
     pub presented_unique: AtomicU64,
+    pub gv16_under15: AtomicU64,
     pub presented_repeat: AtomicU64,
     pub direct_wakes: AtomicU64,
     pub lab_present_interval: lab::LabTiming,
@@ -135,6 +136,7 @@ impl DirectVideoOutput {
             frame_ready: tokio::sync::Notify::new(),
             lab_profile: AtomicU8::new(lab::WAKE | lab::DRAIN),
             presented_unique: AtomicU64::new(0),
+            gv16_under15: AtomicU64::new(0),
             presented_repeat: AtomicU64::new(0),
             direct_wakes: AtomicU64::new(0),
             lab_present_interval: lab::LabTiming::default(),
@@ -228,7 +230,7 @@ impl DirectVideoOutput {
     pub fn finish_present(&self){
         if let Ok(mut s)=self.state.lock(){
             let previous=s.previous_displayed.take();
-            s.retired_texture=if crate::gv15_lab::profile().texture(){previous}else{None};
+            s.retired_texture=if crate::gv15_lab::texture_guard(){previous}else{None};
         }
         self.frame_displayed.notify_all();
     }
@@ -333,6 +335,10 @@ pub struct VideoMetrics {
     pub gv13_recovery_requests: AtomicU64,
     pub gv13_queue_purged: AtomicU64,
     pub gv13_stale_pictures: AtomicU64,
+    pub gv16_probe_calls: AtomicU64,
+    pub gv16_probe_hits: AtomicU64,
+    pub gv16_probe_unmatched: AtomicU64,
+    pub gv16_reused: AtomicU64,
     pub gv13_stale_queue: AtomicU64,
     pub gv13_blocked_aus: AtomicU64,
     /// Access units accepted into the decode queue.

@@ -1,7 +1,7 @@
-name: OpenNOW GV15 Offline Lab
+name: OpenNOW GV16 Ultra Low Latency Lab
 on:
   push:
-    branches: ['lab/gv15-offline']
+    branches: ['lab/gv16-ultra-low-latency']
   workflow_dispatch:
 permissions:
   contents: read
@@ -14,7 +14,7 @@ jobs:
       - run: python3 scripts/generate-offline-fixtures.py
       - uses: actions/upload-artifact@v4
         with:
-          name: GV15L-fixtures
+          name: GV16L-fixtures
           path: static/offline/*.bin
           if-no-files-found: error
   build:
@@ -26,7 +26,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          name: GV15L-fixtures
+          name: GV16L-fixtures
           path: static/offline
       - run: |
           rustc --edition=2024 --test src/streaming/video/lab.rs -o /tmp/lab && /tmp/lab
@@ -39,13 +39,13 @@ jobs:
           RUSTFLAGS: "-C target-feature=-neon"
         run: |
           cargo vita build vpk --release
-          cp target/armv7-sony-vita-newlibeabihf/release/opennow-vita.vpk OpenNOW-GV15L-0052.vpk
-          unzip -t OpenNOW-GV15L-0052.vpk
-          unzip -p OpenNOW-GV15L-0052.vpk sce_sys/param.sfo | grep -aF GV15LAB01
-          grep -aF GV15_OFFLINE target/armv7-sony-vita-newlibeabihf/release/opennow-vita.elf >/dev/null
-          sha256sum OpenNOW-GV15L-0052.vpk
+          cp target/armv7-sony-vita-newlibeabihf/release/opennow-vita.vpk OpenNOW-GV16L-0053.vpk
+          unzip -t OpenNOW-GV16L-0053.vpk
+          unzip -p OpenNOW-GV16L-0053.vpk sce_sys/param.sfo | grep -aF GV16LAB01
+          grep -aF GV16_OFFLINE target/armv7-sony-vita-newlibeabihf/release/opennow-vita.elf >/dev/null
+          sha256sum OpenNOW-GV16L-0053.vpk
       - uses: actions/upload-artifact@v4
         with:
-          name: OpenNOW-GV15L-0052
-          path: OpenNOW-GV15L-0052.vpk
+          name: OpenNOW-GV16L-0053
+          path: OpenNOW-GV16L-0053.vpk
           if-no-files-found: error
