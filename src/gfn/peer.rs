@@ -433,6 +433,8 @@ async fn run_peer(
         .context("failed to build peer connection")?;
 
     let remote_ufrag = crate::gfn::sdp::extract_ice_credentials(&sanitized_offer).ufrag;
+    // Read REMB support before the SDP string is moved into the WebRTC parser.
+    let remote_supports_remb = sanitized_offer.contains("goog-remb");
     let offer = RTCSessionDescription::offer(sanitized_offer)
         .context("NVIDIA offer SDP was rejected by the SDP parser")?;
     pc.set_remote_description(offer)
@@ -572,7 +574,7 @@ async fn run_peer(
         saved_answer_sdp.contains("nack"),
         saved_answer_sdp.contains("goog-remb")
     );
-    let remb_negotiated=sanitized_offer.contains("goog-remb") && saved_answer_sdp.contains("goog-remb");
+    let remb_negotiated = remote_supports_remb && saved_answer_sdp.contains("goog-remb");
     let mut congestion=crate::gv15_lab::Congestion::new(stream_settings.max_bitrate_mbps);
     let mut congestion_ticks=0u32;
     log_stream!("GV15 profile={profile:?} initial_ceiling={} remb_negotiated={remb_negotiated}",stream_settings.max_bitrate_mbps);
