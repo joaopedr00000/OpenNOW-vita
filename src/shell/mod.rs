@@ -221,6 +221,7 @@ pub async fn run(mut app: App) -> Result<()> {
     let mut last_direction_repeat_at = Instant::now();
     let mut text_input_active = false;
     let mut touch_owned_by_ui = false;
+    let mut front_finger:Option<i64>=None;
     let mut touch_owned_by_stick_zone = false;
     let mut stream_touch = StreamTouchState::default();
     let mut rear_touch = RearTouchTriggers::default();
@@ -253,6 +254,8 @@ pub async fn run(mut app: App) -> Result<()> {
             menu_until=menu_session.map(|_|Instant::now()+MENU_VISIBLE_TIME);
             menu_video_seen=false;
             overlay_cache=None;
+            front_finger=None;touch_owned_by_ui=false;touch_owned_by_stick_zone=false;
+            stream_touch=StreamTouchState::default();
         }
         // Full five-second window at the first actual video frame.
         if !menu_video_seen && let AppState::Streaming{peer,..}=&app.state && peer.video_frame().is_some(){
@@ -299,6 +302,28 @@ pub async fn run(mut app: App) -> Result<()> {
             // Refresh on front touch only; reveal without stealing the current gesture.
             if menu_session.is_some() && front_touch_position(&event,screen_points).is_some(){
                 menu_until=Some(Instant::now()+MENU_VISIBLE_TIME);
+            }
+            // Ignore SDL's synthesized duplicate mouse events; native front-touch is canonical.
+            if menu_session.is_some() && matches!(event,
+                sdl2::event::Event::MouseMotion{which,..} |
+                sdl2::event::Event::MouseButtonDown{which,..} |
+                sdl2::event::Event::MouseButtonUp{which,..} if which==u32::MAX){continue;}
+            // A second finger may still drive a stick zone, but must not hijack the mouse/UI gesture.
+            if menu_session.is_some(){
+                match event {
+                    sdl2::event::Event::FingerDown{touch_id,finger_id,..} if touch_id==crate::input::FRONT_TOUCH_DEVICE_ID=>{
+                        if front_finger.is_some(){continue;}
+                        front_finger=Some(finger_id);
+                    }
+                    sdl2::event::Event::FingerMotion{touch_id,finger_id,..} if touch_id==crate::input::FRONT_TOUCH_DEVICE_ID=>{
+                        if front_finger!=Some(finger_id){continue;}
+                    }
+                    sdl2::event::Event::FingerUp{touch_id,finger_id,..} if touch_id==crate::input::FRONT_TOUCH_DEVICE_ID=>{
+                        if front_finger!=Some(finger_id){continue;}
+                        front_finger=None;
+                    }
+                    _=>{}
+                }
             }
             // Ownership of a touch is decided once, on finger-down, and the rest of the gesture
             // follows it. Deciding per-event would let a drag that starts on the game and ends on
@@ -527,7 +552,7 @@ pub async fn run(mut app: App) -> Result<()> {
         // Bound the wait so input/UI and teardown remain responsive even if video stalls.
         let live_video = latest_video.is_some() && wake_output.is_some();
         if live_video {
-            let earliest = last_present + Duration::from_millis(8);
+            let earliest = last_present + Duration::from_millis(6);
             if Instant::now() < earliest { tokio::time::sleep(earliest.saturating_duration_since(Instant::now())).await; }
         }
         surface.sync_video_frame(streaming_peer, latest_video.as_ref())?;
@@ -557,7 +582,7 @@ pub async fn run(mut app: App) -> Result<()> {
             if reuse && textures_delta.set.is_empty() && textures_delta.free.is_empty()
                 && let Some(output) = &wake_output
                 && Instant::now() < fast_deadline {
-                let earliest = last_present + Duration::from_millis(8);
+                let earliest = last_present + Duration::from_millis(6);
                 if earliest < fast_deadline {
                     if Instant::now() < earliest { tokio::time::sleep(earliest.saturating_duration_since(Instant::now())).await; }
                     while Instant::now() < fast_deadline {
@@ -577,7 +602,7 @@ pub async fn run(mut app: App) -> Result<()> {
                              if select_pulse_until.is_some_and(|until|Instant::now()<until){pad.buttons|=0x0020;}
                              peer.send_gamepad(pad);
                          }
-                        let wait = fast_deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(4));
+                        let wait = fast_deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(2));
                         tokio::select! { _ = output.frame_ready.notified()=>{}, _=tokio::time::sleep(wait)=>{} }
                     }
                 }

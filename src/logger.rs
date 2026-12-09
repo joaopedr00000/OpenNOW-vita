@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender, RecvTimeoutError};
 use std::time::{Duration, Instant, SystemTime};
 
-pub const BUILD_ID: &str = "GV19-0057";
+pub const BUILD_ID: &str = "GV20-0058";
 static LOG_OK: AtomicBool = AtomicBool::new(false);
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 enum Event { Line(String, Option<String>), End(SyncSender<()>) }
@@ -18,7 +18,7 @@ pub fn logs_dir() -> PathBuf {
     if cfg!(target_os = "vita") { PathBuf::from("ux0:/data/opennow-vita-test/logs/playable") } else { PathBuf::from("opennow/logs/playable") }
 }
 pub fn frame_stats_path() -> PathBuf { SESSION_DIR.get().cloned().unwrap_or_else(logs_dir).join("stream-frames.log") }
-pub fn build_status() -> &'static str { if LOG_OK.load(Ordering::Acquire) { BUILD_ID } else { "GV19-0057 / LOG ERROR" } }
+pub fn build_status() -> &'static str { if LOG_OK.load(Ordering::Acquire) { BUILD_ID } else { "GV20-0058 / LOG ERROR" } }
 pub fn dropped() -> u64 { DROPPED.load(Ordering::Relaxed) }
 fn timestamp() -> Duration { SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default() }
 fn open_fresh(path: &std::path::Path) -> Result<File> {

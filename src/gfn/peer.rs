@@ -661,7 +661,8 @@ async fn run_peer(
     let mut pending_commands: Vec<PeerCommand> = Vec::new();
     let mut gamepad_batch:Vec<(GamepadInput,Instant)>=Vec::with_capacity(8);
     let mut mouse_events = Vec::new();
-    let mut key_events: Vec<(KeyStroke, bool)> = Vec::new();
+    let mut key_events: std::collections::VecDeque<(KeyStroke, bool)> = std::collections::VecDeque::with_capacity(32);
+    let mut key_retries=0u64;
     let mut ingress = BytesMut::with_capacity(2048);
     const IDLE_TIMEOUT: Duration = Duration::from_secs(86400);
 
@@ -1251,7 +1252,7 @@ async fn run_peer(
 
         gamepad_batch.clear();
         mouse_events.clear();
-        key_events.clear();
+        // Retain unsent key transitions in order, including key-up.
         for command in pending_commands.drain(..) {
             match command {
                 PeerCommand::RemoteIce(candidate) => {
@@ -1277,7 +1278,15 @@ async fn run_peer(
                     }else{if gamepad_batch.len()>=32{gamepad_batch.remove(0);lab_input_coalesced+=1;}gamepad_batch.push((input,queued_at));}
                 }
                 PeerCommand::Mouse(event) => mouse_events.push(event),
-                PeerCommand::Key { key, pressed } => key_events.push((key, pressed)),
+                PeerCommand::Key { key, pressed } => {
+                    if key_events.len()>=128{
+                        let message="input key queue saturated; stopping rather than losing key releases".to_owned();
+                        log_stream!("{message}");
+                        let _=event_tx.send(PeerEvent::Disconnected(message));
+                        let _=pc.close();return Ok(());
+                    }
+                    key_events.push_back((key,pressed));
+                },
                 PeerCommand::SetMaxBitrate(kbps) => {
                     let kbps = kbps.max(1000);
                     saved_answer_sdp =
@@ -1374,10 +1383,15 @@ async fn run_peer(
             && let Some(id) = input_channel_id
             && let Some(mut channel) = pc.data_channel(id)
         {
-            for (key, pressed) in key_events.drain(..) {
-                let timestamp_us = session_clock.elapsed().as_micros() as u64;
-                let packet = input_encoder.encode_key(key, pressed, timestamp_us);
-                let _ = channel.send(BytesMut::from(&packet[..]));
+            while let Some(&(key,pressed))=key_events.front(){
+                let timestamp_us=session_clock.elapsed().as_micros()as u64;
+                let packet=input_encoder.encode_key(key,pressed,timestamp_us);
+                if channel.send(BytesMut::from(&packet[..])).is_err(){
+                    key_retries+=1;
+                    if key_retries==1 || key_retries%100==0{log_stream!("GV20 key send retry count={key_retries} pending={}",key_events.len());}
+                    break;
+                }
+                key_events.pop_front();
             }
         }
     }

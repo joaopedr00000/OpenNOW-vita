@@ -1,8 +1,8 @@
-name: OpenNOW Vita playable 0057
+name: OpenNOW Vita playable 0058
 
 on:
   push:
-    branches: ['test/opennow-playable-0057']
+    branches: ['test/opennow-playable-0058']
 
 permissions:
   contents: read
@@ -41,9 +41,9 @@ jobs:
           unzip -t opennow-vita.vpk
           unzip -p opennow-vita.vpk sce_sys/param.sfo | grep -aF 'OPENNOWT1' >/dev/null
           unzip -p opennow-vita.vpk sce_sys/param.sfo | grep -aF 'OpenNOW Vita' >/dev/null
-          unzip -p opennow-vita.vpk sce_sys/param.sfo | grep -aF '00.57' >/dev/null
-          unzip -p opennow-vita.vpk gv15.txt | grep -F 'GV19-0057' >/dev/null
-          grep -aF 'GV19-0057' target/armv7-sony-vita-newlibeabihf/release/opennow-vita.elf >/dev/null
+          unzip -p opennow-vita.vpk sce_sys/param.sfo | grep -aF '00.58' >/dev/null
+          unzip -p opennow-vita.vpk gv15.txt | grep -F 'GV20-0058' >/dev/null
+          grep -aF 'GV20-0058' target/armv7-sony-vita-newlibeabihf/release/opennow-vita.elf >/dev/null
           unzip -p opennow-vita.vpk eboot.bin > /tmp/opt01-packaged-eboot.bin
           cmp /tmp/opt01-packaged-eboot.bin target/armv7-sony-vita-newlibeabihf/release/opennow-vita.self
           grep -aF 'GV06 requested_backend=' target/armv7-sony-vita-newlibeabihf/release/opennow-vita.elf >/dev/null
@@ -52,7 +52,7 @@ jobs:
           sha256sum opennow-vita.vpk
       - uses: actions/upload-artifact@v4
         with:
-          name: OpenNOW-Vita-0057
+          name: OpenNOW-Vita-0058
           path: opennow-vita.vpk
           retention-days: 30
           if-no-files-found: error

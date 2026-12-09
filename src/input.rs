@@ -305,6 +305,7 @@ pub struct StreamTouchState {
     /// Accumulated travel since finger-down, to tell a tap from a drag.
     travel: f32,
     down_at: Option<std::time::Instant>,
+    remainder: (f32,f32),
 }
 
 /// How far (in normalized touch units) a finger may travel and still count as a tap.
@@ -327,14 +328,18 @@ impl StreamTouchState {
                 self.last = Some((x, y));
                 self.travel = 0.0;
                 self.down_at = Some(std::time::Instant::now());
+                self.remainder=(0.0,0.0);
             }
             Event::FingerMotion { touch_id, x, y, .. } if touch_id == FRONT_TOUCH_DEVICE_ID => {
                 if let Some((prev_x, prev_y)) = self.last {
                     let (dx, dy) = (x - prev_x, y - prev_y);
                     self.travel += (dx * dx + dy * dy).sqrt();
                     // Normalized touch delta scaled into host pixels.
-                    let move_x = (dx * stream_size.0).round() as i32;
-                    let move_y = (dy * stream_size.1).round() as i32;
+                    let px=dx*stream_size.0+self.remainder.0;
+                    let py=dy*stream_size.1+self.remainder.1;
+                    let move_x=px.round()as i32;
+                    let move_y=py.round()as i32;
+                    self.remainder=(px-move_x as f32,py-move_y as f32);
                     if move_x != 0 || move_y != 0 {
                         out.push(MouseEvent::MoveBy {
                             dx: move_x.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
@@ -362,6 +367,7 @@ impl StreamTouchState {
                 self.last = None;
                 self.travel = 0.0;
                 self.down_at = None;
+                self.remainder=(0.0,0.0);
             }
             _ => {}
         }
