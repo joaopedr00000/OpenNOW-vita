@@ -443,6 +443,8 @@ pub struct App {
     pub(crate) confirm_exit: bool,
     /// Whether the streaming toolbar is visible. Hold SELECT two seconds to toggle it.
     pub(crate) toolbar_expanded: bool,
+    /// Collapsed menu arrow visibility during the touch wake window.
+    pub(crate) toolbar_button_visible: bool,
     /// Whether the in-stream controls quick modal (L2/R2 & L3/R3 settings) is showing.
     pub(crate) show_controls_modal: bool,
     pub(crate) keyboard_open: bool,
@@ -603,6 +605,7 @@ impl App {
             last_dispatched_search_query: None,
             confirm_exit: false,
             toolbar_expanded: false,
+            toolbar_button_visible: false,
             show_controls_modal: false,
             keyboard_open: false,
             key_shift: false,

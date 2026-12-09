@@ -232,7 +232,11 @@ pub async fn run(mut app: App) -> Result<()> {
     let mut select_session:Option<Instant>=None;
     let mut frame_stats = FrameStats::default();
     let mut last_present = Instant::now();
-    let mut overlay_cache:Option<(Instant,Instant,bool,bool)>=None;
+    let mut overlay_cache:Option<(Instant,Instant,bool,bool,bool)>=None;
+    let mut menu_session:Option<Instant>=None;
+    let mut menu_until:Option<Instant>=None;
+    let mut menu_video_seen=false;
+    const MENU_VISIBLE_TIME:Duration=Duration::from_secs(5);
     crate::logger::write_frame_stats("=== OpenNOW-vita frame stats — new session ===");
 
     loop {
@@ -242,6 +246,20 @@ pub async fn run(mut app: App) -> Result<()> {
         let mut egui_events = Vec::new();
         let mut direct_commands = Vec::new();
         let mut stream_mouse_events = Vec::new();
+        let current_menu_session=match &app.state{AppState::Streaming{session_start,..}=>Some(*session_start),_=>None};
+        let new_menu_session=current_menu_session!=menu_session;
+        if new_menu_session {
+            menu_session=current_menu_session;
+            menu_until=menu_session.map(|_|Instant::now()+MENU_VISIBLE_TIME);
+            menu_video_seen=false;
+            overlay_cache=None;
+        }
+        // Full five-second window at the first actual video frame.
+        if !menu_video_seen && let AppState::Streaming{peer,..}=&app.state && peer.video_frame().is_some(){
+            menu_video_seen=true;
+            menu_until=Some(Instant::now()+MENU_VISIBLE_TIME);
+        }
+        app.toolbar_button_visible=menu_until.is_some_and(|at|Instant::now()<at);
         let touch_drives_stream =
             matches!(app.state, AppState::Streaming { .. }) && !app.ui_owns_touch();
         let screen_points = (WIDTH as f32 / UI_SCALE, HEIGHT as f32 / UI_SCALE);
@@ -250,6 +268,9 @@ pub async fn run(mut app: App) -> Result<()> {
             // Fingertips are wider than a button's hit box.
             .map(|rect| rect.expand(8.0))
             .collect();
+        if !new_menu_session && app.toolbar_button_visible && !app.toolbar_expanded {
+            if let Some(rect)=crate::app::ui::stream_menu_rect(&egui_ctx){stream_ui_rects.push(rect.expand(8.0));}
+        }
         if app.keyboard_open {
             let screen = egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -275,6 +296,10 @@ pub async fn run(mut app: App) -> Result<()> {
             }
             rear_touch.handle(&event);
             stick_zones.handle(&event);
+            // Refresh on front touch only; reveal without stealing the current gesture.
+            if menu_session.is_some() && front_touch_position(&event,screen_points).is_some(){
+                menu_until=Some(Instant::now()+MENU_VISIBLE_TIME);
+            }
             // Ownership of a touch is decided once, on finger-down, and the rest of the gesture
             // follows it. Deciding per-event would let a drag that starts on the game and ends on
             // the button swallow the mouse-up, leaving the host holding the button down.
@@ -332,6 +357,7 @@ pub async fn run(mut app: App) -> Result<()> {
             }
         }
 
+        app.toolbar_button_visible=menu_until.is_some_and(|at|Instant::now()<at);
         match held_menu_direction(controller.as_ref()) {
             Some(direction) if held_direction == Some(direction) => {
                 if held_direction_since.elapsed() >= DIRECTION_REPEAT_INITIAL_DELAY
@@ -432,10 +458,10 @@ pub async fn run(mut app: App) -> Result<()> {
         }
 
         let cache_key=match &app.state{
-            AppState::Streaming{peer,session_start,..} if peer.video_frame().is_some() && !app.show_controls_hint && !app.show_controls_modal && !app.keyboard_open && !app.confirm_exit && !app.toolbar_expanded =>Some((*session_start,app.show_stream_stats,app.mouse_trackpad_enabled)),
+            AppState::Streaming{peer,session_start,..} if peer.video_frame().is_some() && !app.show_controls_hint && !app.show_controls_modal && !app.keyboard_open && !app.confirm_exit && !app.toolbar_expanded =>Some((*session_start,app.show_stream_stats,app.mouse_trackpad_enabled,app.toolbar_button_visible)),
             _=>None
         };
-        let reuse=!had_direct_commands && egui_events.is_empty() && cache_key.is_some_and(|(session,stats,mouse)|overlay_cache.is_some_and(|(at,s,k,m)|s==session&&k==stats&&m==mouse&&at.elapsed()<Duration::from_millis(250)));
+        let reuse=!had_direct_commands && egui_events.is_empty() && cache_key.is_some_and(|(session,stats,mouse,menu)|overlay_cache.is_some_and(|(at,s,k,m,b)|s==session&&k==stats&&m==mouse&&b==menu&&at.elapsed()<Duration::from_millis(250)));
         let (textures_delta,prepare_stats,build_ui_elapsed,tessellate_elapsed)=if reuse{
             (egui::TexturesDelta::default(),egui_painter::PaintStats::default(),Duration::ZERO,Duration::ZERO)
         }else{
@@ -486,7 +512,7 @@ pub async fn run(mut app: App) -> Result<()> {
             egui_ctx.tessellate(full_output.shapes, full_output.pixels_per_point);
         let tessellate_elapsed = tessellate_started_at.elapsed();
         let prepare_stats=surface.prepare_egui(full_output.pixels_per_point,&clipped_primitives,&full_output.textures_delta);
-        overlay_cache=if full_output.textures_delta.free.is_empty(){cache_key.map(|(s,k,m)|(Instant::now(),s,k,m))}else{None};
+        overlay_cache=if full_output.textures_delta.free.is_empty(){cache_key.map(|(s,k,m,b)|(Instant::now(),s,k,m,b))}else{None};
         (full_output.textures_delta,prepare_stats,build_ui_elapsed,tessellate_elapsed)
         };
 

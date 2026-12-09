@@ -593,6 +593,12 @@ fn stream_stats_panel(
 }
 
 const STREAM_UI_RECTS: &str = "stream_ui_rects";
+const STREAM_MENU_RECT: &str = "stream_menu_rect";
+
+/// Separate reservation prevents an expired menu arrow from swallowing touches.
+pub(crate) fn stream_menu_rect(ctx: &egui::Context) -> Option<egui::Rect> {
+    ctx.data(|data| data.get_temp::<Option<egui::Rect>>(egui::Id::new(STREAM_MENU_RECT)).flatten())
+}
 
 /// Screen-space rects (egui points) of the streaming screen's own controls as of the last frame.
 ///
@@ -952,6 +958,7 @@ pub fn build_ui(ctx: &egui::Context, app: &App) -> Vec<AppCommand> {
                 app.keyboard_open,
                 app.show_stream_stats,
                 app.toolbar_expanded,
+                app.toolbar_button_visible,
                 app.mouse_trackpad_enabled,
                 app.battery,
                 Some(*session_start),
@@ -3744,6 +3751,7 @@ fn streaming_screen(
     keyboard_open: bool,
     show_stats: bool,
     toolbar_expanded: bool,
+    toolbar_button_visible: bool,
     mouse_trackpad_enabled: bool,
     battery: Option<crate::power::BatteryStatus>,
     session_start: Option<std::time::Instant>,
@@ -3955,6 +3963,14 @@ fn streaming_screen(
                     let collapse = stream_icon_button(ui, StreamIcon::Collapse, ACCENT);
                     reserve_stream_touch(ui.ctx(), collapse.rect);
                     if collapse.clicked() {
+                        command = Some(AppCommand::ToggleToolbar);
+                    }
+                } else if toolbar_button_visible {
+                    let expand = stream_icon_button(ui, StreamIcon::Expand, ACCENT);
+                    ui.ctx().data_mut(|data| {
+                        data.insert_temp(egui::Id::new(STREAM_MENU_RECT), Some(expand.rect));
+                    });
+                    if expand.clicked() {
                         command = Some(AppCommand::ToggleToolbar);
                     }
                 }
